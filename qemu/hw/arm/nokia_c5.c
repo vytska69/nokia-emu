@@ -34,6 +34,7 @@
 #include "qemu/host-utils.h"
 #include "exec/address-spaces.h"
 #include "cpu.h"
+#include "target/arm/cpregs.h"
 
 #define C5_SDRAM_BASE   0x10000000   /* the bootstrap's pre-MMU debug check reads 0x10001f00 */
 #define C5_SRAM_BASE    0x30000000   /* internal SRAM: loader save area 0x30003810, stack 0x30003f00 */
@@ -296,7 +297,7 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
      * and usable (0x20033120 bit 1) unless it is switched off.
      */
     case 0x20033130:
-        return value | 0x4000;
+        return value | 0x4400;   /* bit 10: running again after sleep, waited for with 0x20033120 bits 15:14 clear (power.dll 0x8011002c) */
     case 0x20033120:
         return value | (c5_pll1_off ? 0 : 0x2);
     case 0x200331f0:
@@ -851,6 +852,15 @@ static void nokia_c5_init(MachineState *machine)
      * 32-byte lines, the value QEMU uses for its other ARM11 cores. The C5's exact cache sizes are not confirmed.
      */
     cpu->ctr = 0x1d192992;
+    /*
+     * ARM1176 Debug Status and Control Register, which QEMU's arm1176 lacks. The kernel (0x80110284) tests bit 14, halting
+     * debug-mode enabled by a debugger: none is attached.
+     */
+    static const ARMCPRegInfo dscr = {
+        .name = "DSCR", .cp = 14, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 0,
+        .access = PL1_R, .type = ARM_CP_CONST, .resetvalue = 0,
+    };
+    define_one_arm_cp_reg(cpu, &dscr);
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
     c5_intc.cpu_irq = qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ);
     for (int n = 0; n < C5_NTIMER; n++) {
