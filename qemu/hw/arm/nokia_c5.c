@@ -37,6 +37,7 @@
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "ui/input.h"
+#include "audio/audio.h"
 #include "qemu/guest-random.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -212,7 +213,7 @@ static bool c5_dsp_send(const uint8_t *cell)
     return true;
 }
 
-static void c5_dsp_message(uint8_t *msg, size_t len)
+static bool c5_dsp_message(uint8_t *msg, size_t len)
 {
     static unsigned slot;
     uint8_t cell[16] = { 0 };
@@ -231,6 +232,217 @@ static void c5_dsp_message(uint8_t *msg, size_t len)
     }
     if (!c5_dsp_send(cell)) {
         qemu_log_mask(LOG_UNIMP, "dsp: no room for message %02x %02x\n", msg[3], msg[9]);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * PCM streams between Symbian (aamdaif.dll, "raw M-DAIF audio link") and the DSP. A stream is one of the 4 ring buffers of 0x31:
+ *   0 playback, 48 kHz stereo, 32-bit words holding 24-bit samples   1 recording, 48 kHz stereo, 16-bit
+ *   2 voice playback, 8 or 16 kHz mono, 16-bit                       3 voice recording, the same
+ * A buffer is an array of units of 480 samples (44.1/48 kHz), 320 (16 kHz) or 160 (8 kHz), all channels together, and inside a
+ * unit the channels follow each other (APE 0x80b85786): 240 left, then 240 right.
+ *   0x34  a stream, c position where valid data ends, 10 units after which to ask for more, 12 channels, 14 rate
+ *   0x35  a stream, c position up to which the DSP has read: the ARM fills up and sends the next 0x34 (0x80b5c4aa)
+ *   0x36  a stream, c position, 10 units after which to report     0x37  a, c position up to which the DSP has written
+ * Positions are byte offsets in the buffer. The ARM sends one 0x34 / 0x36 for each 0x35 / 0x37 and one to start, always from
+ * position 0. No message names the stream that stops (0x80b5bd32): the ARM just sends no more for it.
+ */
+typedef struct C5Pcm {
+    QEMUTimer *timer;
+    SWVoiceOut *out;
+    SWVoiceIn *in;
+    uint8_t obj, chcode[2], ratecode[2];
+    bool started;                       /* a 0x34 has come since the buffer was opened */
+    uint32_t bytes, ch, hz, unit;       /* bytes per sample; bytes per unit */
+    uint32_t pos, valid;                /* the DSP's position, and how much may still be read or written from there */
+    uint32_t told, lead, first;         /* position in the last report, how far the ARM fills beyond it, end of the first 0x34 */
+    int64_t due;                        /* when the present unit ends, ns */
+    uint32_t left;                      /* units until the next report, 0 = none is wanted */
+} C5Pcm;
+
+static const struct { uint32_t at, size; } c5_pcm_buf[4] = {
+    { 0x0, 38400 }, { 0xa000, 19200 }, { 0xf000, 6400 }, { 0x11000, 6400 },
+};
+static C5Pcm c5_pcm[4];
+static QEMUSoundCard c5_card;
+static bool c5_card_ok;
+
+static void c5_pcm_voice(void *opaque, int avail)
+{
+    /* the timer below moves the samples; QEMU only needs a callback to exist */
+}
+
+/* rate codes of Aamm.dll 0x809b3928; false if the machine does not know the rate */
+static bool c5_pcm_format(int n, const uint8_t *channels, const uint8_t *rate)
+{
+    C5Pcm *s = &c5_pcm[n];
+    uint32_t hz, bytes = n == 0 ? 4 : 2, ch = lduw_be_p(channels) + 1;
+    switch (lduw_be_p(rate)) {
+    case 0x002: hz = 8000; break;
+    case 0x010: hz = 16000; break;
+    case 0x100: hz = 44100; break;
+    case 0x200: hz = 48000; break;
+    default: return false;
+    }
+    if (ch > 2 || c5_pcm_buf[n].size % (bytes * (hz >= 44100 ? 480 : hz / 50))) {
+        return false;
+    }
+    memcpy(s->chcode, channels, 2);
+    memcpy(s->ratecode, rate, 2);
+    if (s->hz == hz && s->ch == ch) {
+        return true;
+    }
+    s->hz = hz;
+    s->ch = ch;
+    s->bytes = bytes;
+    s->unit = bytes * (hz >= 44100 ? 480 : hz / 50);
+    if (c5_card_ok) {
+        struct audsettings as = { .freq = hz, .nchannels = ch, .fmt = AUDIO_FORMAT_S16, .endianness = HOST_BIG_ENDIAN };
+        if (n & 1) {
+            s->in = AUD_open_in(&c5_card, s->in, n == 1 ? "record" : "voice-in", s, c5_pcm_voice, &as);
+        } else {
+            s->out = AUD_open_out(&c5_card, s->out, n == 0 ? "play" : "voice-out", s, c5_pcm_voice, &as);
+        }
+    }
+    return true;
+}
+
+static void c5_pcm_stop(int n)
+{
+    C5Pcm *s = &c5_pcm[n];
+    timer_del(s->timer);
+    s->valid = s->left = s->pos = s->told = 0;
+    s->started = false;
+    AUD_set_active_out(s->out, 0);
+    AUD_set_active_in(s->in, 0);
+}
+
+static void c5_pcm_report(int n)
+{
+    C5Pcm *s = &c5_pcm[n];
+    uint8_t m[0x14] = { 0x12, 0x6c, 0x7c, 0xf3, 0, 0, s->obj, 0, 0, n & 1 ? 0x37 : 0x35 };
+    stw_be_p(m + 0xa, n);
+    stl_be_p(m + 0xc, s->pos);
+    memcpy(m + 0x10, s->chcode, 2);
+    memcpy(m + 0x12, s->ratecode, 2);
+    if (c5_dsp_message(m, n & 1 ? 0x14 : 0x10)) {
+        s->told = s->pos;
+        s->left = 0;
+    } else {
+        s->left = 1;                    /* the mailbox is full: again after the next unit */
+    }
+}
+
+/* one unit has passed */
+static void c5_pcm_unit(void *opaque)
+{
+    int n = (intptr_t)opaque;
+    C5Pcm *s = &c5_pcm[n];
+    uint32_t frames = s->unit / (s->bytes * s->ch);
+    uint8_t raw[1920];
+    int16_t pcm[960] = { 0 };
+    if (s->valid < s->unit) {                              /* stopped, or the ARM is late: keep the position, see c5_pcm_request */
+        s->valid = 0;
+        AUD_set_active_out(s->out, 0);
+        AUD_set_active_in(s->in, 0);
+        return;
+    }
+    if (n & 1) {
+        if (s->in) {
+            AUD_read(s->in, pcm, frames * s->ch * 2);      /* what is missing stays silent */
+        }
+        for (uint32_t c = 0; c < s->ch; c++) {
+            for (uint32_t i = 0; i < frames; i++) {
+                stw_le_p(raw + 2 * (c * frames + i), pcm[i * s->ch + c]);
+            }
+        }
+        cpu_physical_memory_write(C5_MDI + c5_pcm_buf[n].at + s->pos, raw, s->unit);
+    } else {
+        cpu_physical_memory_read(C5_MDI + c5_pcm_buf[n].at + s->pos, raw, s->unit);
+        for (uint32_t c = 0; c < s->ch; c++) {
+            for (uint32_t i = 0; i < frames; i++) {
+                const uint8_t *p = raw + s->bytes * (c * frames + i);
+                int64_t v = s->bytes == 4 ? ((int64_t)(int32_t)ldl_le_p(p) + 0x80) >> 8 : (int16_t)lduw_le_p(p);
+                pcm[i * s->ch + c] = MIN(MAX(v, INT16_MIN), INT16_MAX);
+            }
+        }
+        if (s->out) {
+            AUD_write(s->out, pcm, frames * s->ch * 2);
+        }
+    }
+    s->valid -= s->unit;
+    s->pos = (s->pos + s->unit) % c5_pcm_buf[n].size;
+    s->due += muldiv64(frames, NANOSECONDS_PER_SECOND, s->hz);     /* timer_expire_time_ns() is -1 inside the callback */
+    timer_mod(s->timer, s->due);
+    if (s->left && --s->left == 0) {
+        c5_pcm_report(n);
+    }
+}
+
+static void c5_pcm_run(int n)
+{
+    C5Pcm *s = &c5_pcm[n];
+    if (!timer_pending(s->timer)) {
+        AUD_set_active_out(s->out, 1);
+        AUD_set_active_in(s->in, 1);
+        s->due = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + muldiv64(s->unit / (s->bytes * s->ch), NANOSECONDS_PER_SECOND, s->hz);
+        timer_mod(s->timer, s->due);
+    }
+}
+
+/* 0x34 and 0x36; the answer comes later, from c5_pcm_unit */
+static void c5_pcm_request(const uint8_t *req, size_t len)
+{
+    unsigned n = lduw_be_p(req + 0xa);
+    uint32_t end = ldl_be_p(req + 0xc), size;
+    C5Pcm *s;
+    bool play = req[9] == 0x34;
+    if (n > 3 || play == (n & 1) || len < (play ? 0x16 : 0x12) || end > c5_pcm_buf[n].size ||
+        (play && !c5_pcm_format(n, req + 0x12, req + 0x14)) || !c5_pcm[n].hz) {
+        qemu_log_mask(LOG_GUEST_ERROR, "dsp: bad audio request %02x, stream %u, position 0x%x\n", req[9], n, end);
+        return;
+    }
+    s = &c5_pcm[n];
+    size = c5_pcm_buf[n].size;
+    end %= size;
+    s->obj = req[7];
+    if (play) {
+        /*
+         * A link starts at 0 again without telling. It is a new start if the last 0x34 has not been answered yet, or if the end is
+         * not as far beyond the last 0x35 as before and the buffer is dry or the end is that of a first 0x34. If the last 0x35 was
+         * for position 0 the two look the same; a dry buffer then counts as a new start.
+         */
+        uint32_t lead = (end + size - s->told) % size;
+        if (!s->started || s->left || (!s->valid && !s->told) ||
+            (lead != s->lead && (!s->valid || end == s->first))) {
+            s->pos = s->told = 0;
+            s->first = lead = end;
+        }
+        s->lead = lead;
+        s->valid = (end + size - s->pos) % size;
+        s->valid = s->valid ? s->valid : size;
+    } else {
+        /* the ARM gives back what the last 0x37 reported, plus a whole buffer: the same offset (0x80b5c2a4) */
+        if (!s->started || s->left || end != s->told) {
+            s->pos = s->told = end;
+        }
+        s->valid = size - (s->pos + size - end) % size;
+    }
+    s->started = true;
+    s->left = MAX(lduw_be_p(req + 0x10), 1);
+    c5_pcm_run(n);
+}
+
+static void c5_pcm_init(MachineState *machine)
+{
+    if (machine->audiodev) {
+        c5_card.state = audio_state_by_name(machine->audiodev, &error_abort);
+        c5_card_ok = AUD_register_card("nokia-c5", &c5_card, &error_abort);
+    }
+    for (int n = 0; n < 4; n++) {
+        c5_pcm[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_pcm_unit, (void *)(intptr_t)n);
     }
 }
 
@@ -239,7 +451,7 @@ static void c5_dsp_message(uint8_t *msg, size_t len)
  * from the start of the Phonet header: 7 sender object, 8 transaction, 9 message; the numbers are big endian.
  *
  *   0x30 where the PCM buffers are     0x31: addresses of 4 buffers at 0xc, their sizes at 0x1c (aamdaif.dll maps them and
- *                                      divides the sizes by 1920, 960, 320 or 640 bytes: 10 ms at 48 kHz stereo and so on)
+ *                                      divides the sizes by 1920, 960, 320 or 640 bytes: 5 ms at 48 kHz stereo, 20 ms for voice)
  *   0x32 connect  a stream, c, e channels, 10, 12 rate, 14        0x33: a, c, e rate
  *   0x34 start    a stream, c (32 bits), 10, 12 channels, 14 rate 0x35: a, c (32 bits)
  *   0x36 stop     a stream, c (32 bits), 10                       0x37: a, c (32 bits), 10 channels, 12 rate
@@ -252,37 +464,31 @@ static void c5_dsp_message(uint8_t *msg, size_t len)
  */
 static void c5_dsp_audio(const uint8_t *req, size_t len)
 {
-    static const struct { uint32_t at, size; } pcm[4] = {
-        { 0x0, 38400 }, { 0xa000, 19200 }, { 0xf000, 6400 }, { 0x11000, 6400 },
-    };
-    static uint8_t channels[2], rate[2] = { 0, 2 };
     uint8_t m[0x2c] = { 0x12, 0x6c, 0x7c, 0xf3, 0, 0, req[7], 0, req[8], req[9] + 1 };
     size_t n;
     switch (req[9]) {
     case 0x30:
         for (int i = 0; i < 4; i++) {
-            stl_be_p(m + 0xc + 4 * i, C5_MDI + pcm[i].at);
-            stl_be_p(m + 0x1c + 4 * i, pcm[i].size);
+            stl_be_p(m + 0xc + 4 * i, C5_MDI + c5_pcm_buf[i].at);
+            stl_be_p(m + 0x1c + 4 * i, c5_pcm_buf[i].size);
         }
         n = 0x2c;
         break;
-    case 0x32:
+    case 0x32:                                            /* c: 2 opens, 0 and 1 close */
+        if (lduw_be_p(req + 0xa) < 4) {
+            c5_pcm_stop(lduw_be_p(req + 0xa));
+            if (lduw_be_p(req + 0xc) == 2 && !c5_pcm_format(lduw_be_p(req + 0xa), req + 0xe, req + 0x12)) {
+                qemu_log_mask(LOG_UNIMP, "dsp: format of stream %u is not known\n", lduw_be_p(req + 0xa));
+            }
+        }
         memcpy(m + 0xa, req + 0xa, 4);
         memcpy(m + 0xe, req + 0x12, 2);
         n = 0x10;
         break;
     case 0x34:
-        memcpy(channels, req + 0x12, 2);
-        memcpy(rate, req + 0x14, 2);
-        memcpy(m + 0xa, req + 0xa, 6);
-        n = 0x10;
-        break;
     case 0x36:
-        memcpy(m + 0xa, req + 0xa, 6);
-        memcpy(m + 0x10, channels, 2);
-        memcpy(m + 0x12, rate, 2);
-        n = 0x14;
-        break;
+        c5_pcm_request(req, len);
+        return;
     case 0x3b:
     case 0x3d:
         memcpy(m + 0xa, req + 0xa, req[9] == 0x3b ? 4 : 2);
@@ -764,13 +970,44 @@ static bool c5_i2c_access(hwaddr addr, bool write, uint32_t *value, uint32_t sla
 static uint16_t c5_cbus[8][32] = { [1][0] = 0x0c35 };
 static const uint16_t c5_adc[32] = { [C5_ADC_VBAT] = 588 };
 
+/*
+ * Interrupts of the power ASIC (hw_gazoo.c 0xc63eacba, set up at 0xc63ead54): register 1 of devices 1 and 2 holds the pending
+ * sources (write 1 to clear); the masked ones are in register 2 of device 1 and register 3 of device 2 (0x2ffff and 0x23ffff in
+ * the handler); the software masks all of them at start. Together they raise bit 24 of line bank 4,
+ * high level, interrupt 0x113. Source 10 of the software is bit 0 of device 1: the power key (hal_kbd.c). The key's state is
+ * bit 0 of the status register 0x16, 1 = pressed (0xc6343c2c). After the interrupt the software waits 30 ms, then reads the
+ * state every 50 ms until the key is up. That the release sets the pending bit too is assumed; the software does not need it.
+ */
+#define C5_ASIC_ISR     1
+#define C5_ASIC_IMR(device) ((device) == 1 ? 2 : 3)
+#define C5_ASIC_STATUS  0x16
+#define C5_ASIC_POWERKEY 1                     /* the same bit in the three registers */
+static void c5_gpio_update(void);
+
+static void c5_power_key(bool down)
+{
+    uint16_t before = c5_cbus[1][C5_ASIC_STATUS];
+    c5_cbus[1][C5_ASIC_STATUS] = down ? before | C5_ASIC_POWERKEY : before & ~C5_ASIC_POWERKEY;
+    if (before != c5_cbus[1][C5_ASIC_STATUS]) {
+        c5_cbus[1][C5_ASIC_ISR] |= C5_ASIC_POWERKEY;
+        c5_gpio_update();
+    }
+}
+
 static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
 {
     uint16_t *reg = &c5_cbus[(command >> 6) & 7][command & 0x1f];
     qemu_log_mask(LOG_UNIMP, "cbus: %s %u.%02x %04x\n", write ? "write" : "read ", (command >> 6) & 7, command & 0x1f,
                   write ? data & 0xffff : *reg);
-    if (write && (command & 0x1f)) {
+    uint32_t device = (command >> 6) & 7, number = command & 0x1f;
+    if (write && number == C5_ASIC_ISR && (device == 1 || device == 2)) {
+        *reg &= ~data;                         /* writing 1 clears: the handler acknowledges one source this way (0xc63eac8a) */
+        c5_gpio_update();
+    } else if (write && number && !(device == 1 && number == C5_ASIC_STATUS)) {
         *reg = data;
+        if ((device == 1 || device == 2) && number == C5_ASIC_IMR(device)) {
+            c5_gpio_update();
+        }
     }
     if (((command >> 6) & 7) == 1 && (command & 0x1f) == 8) {
         static uint32_t logged;
@@ -791,7 +1028,8 @@ static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
  * and its input is line l = p (p < 0x58) or p - 0x12 (p >= 0x6a) in bank l / 32, bit l % 32 of 0x20033400 + 0x40 bank:
  *   +0x04 bank enable, +0x08 level, +0x0c pending, +0x10 / +0x14 set / clear enable, +0x18 enabled, +0x20 acknowledge,
  *   +0x28 / +0x2c edge / level, +0x34 / +0x38 high (rising) / low (falling); interrupt 0x13c + l (l < 0x58) or 0xca + l
- * (table 0x800a4830). That +0x28 is "edge" is assumed: the power ASIC's line uses it with "rising", the keypad +0x2c with "low".
+ * (table 0x800a4830). egpio.dll 0x800a38f8 writes +0x2c for trigger type 0 and +0x28 for type 1. That type 0 is level is
+ * assumed: the power ASIC's line uses it with +0x34 (0xc63ead98) and its handler serves one source per interrupt.
  * Only the lines of the keypad are connected here.
  *
  * Keypad (ekeyb.dll): a matrix of inputs, pulled up, and outputs that the driver drives low, so a pressed key pulls its input
@@ -810,7 +1048,19 @@ static uint32_t c5_gpio_level[5], c5_gpio_out[5];
 static struct {
     uint32_t enabled, latched, edge, high, level, active;
     bool on;
-} c5_gpio[4];
+} c5_gpio[5];
+
+static void c5_gpio_input(uint32_t bank, uint32_t bit, int irq, bool level)
+{
+    bool active = level == !!(c5_gpio[bank].high & bit);
+    c5_gpio[bank].level = level ? c5_gpio[bank].level | bit : c5_gpio[bank].level & ~bit;
+    if (active && !(c5_gpio[bank].active & bit)) {
+        c5_gpio[bank].latched |= bit;
+    }
+    c5_gpio[bank].active = active ? c5_gpio[bank].active | bit : c5_gpio[bank].active & ~bit;
+    bool pending = c5_gpio[bank].edge & bit ? c5_gpio[bank].latched & bit : active;
+    c5_set_irq(irq, pending && c5_gpio[bank].on && (c5_gpio[bank].enabled & bit));
+}
 
 static void c5_gpio_update(void)
 {
@@ -821,17 +1071,10 @@ static void c5_gpio_update(void)
     }
     for (int i = 0; i < c5_keypad.nin; i++) {
         uint32_t line = c5_keypad.in[i] < 0x58 ? c5_keypad.in[i] : c5_keypad.in[i] - 0x12;
-        uint32_t bank = line / 32, bit = 1u << line % 32;
-        bool level = !(c5_keys_down[i] & low);
-        bool active = level == !!(c5_gpio[bank].high & bit);
-        c5_gpio[bank].level = level ? c5_gpio[bank].level | bit : c5_gpio[bank].level & ~bit;
-        if (active && !(c5_gpio[bank].active & bit)) {
-            c5_gpio[bank].latched |= bit;
-        }
-        c5_gpio[bank].active = active ? c5_gpio[bank].active | bit : c5_gpio[bank].active & ~bit;
-        bool pending = c5_gpio[bank].edge & bit ? c5_gpio[bank].latched & bit : active;
-        c5_set_irq((line < 0x58 ? 0x13c : 0xca) + line, pending && c5_gpio[bank].on && (c5_gpio[bank].enabled & bit));
+        c5_gpio_input(line / 32, 1u << line % 32, (line < 0x58 ? 0x13c : 0xca) + line, !(c5_keys_down[i] & low));
     }
+    c5_gpio_input(4, 1u << 24, 0x113, (c5_cbus[1][C5_ASIC_ISR] & ~c5_cbus[1][C5_ASIC_IMR(1)]) ||
+                                      (c5_cbus[2][C5_ASIC_ISR] & ~c5_cbus[2][C5_ASIC_IMR(2)]));
 }
 
 /* Returns true when the register is handled here; the others keep their value in the window. */
@@ -850,7 +1093,7 @@ static bool c5_gpio_access(hwaddr addr, bool write, uint32_t *value)
         *value = *bank;
         return !write;
     }
-    if (addr < C5_GPIO_LINE || addr >= C5_GPIO_LINE + 0x100) {
+    if (addr < C5_GPIO_LINE || addr >= C5_GPIO_LINE + 0x140) {
         return false;
     }
     int bank = (addr - C5_GPIO_LINE) >> 6;
@@ -914,10 +1157,15 @@ static void c5_line_read(hwaddr addr, uint32_t mbus, uint32_t *value)
     }
 }
 
-/* Host keys for the phone's key codes. The keys with another meaning on each model are on F5..F9. */
+/*
+ * The power key is not in the matrix but on the power ASIC. On the C5-00 it is the end key too, so there the end key's host key
+ * stands for it; the E52 has both keys. 0xff is not a code of the tables.
+ */
+#define C5_KEY_POWER    0xff
+/* Host keys for the phone's key codes. The keys with another meaning on each model are on F5..F9, but F8 is the power key. */
 static const struct {
     uint8_t code;
-    QKeyCode key[2];
+    QKeyCode key[2];                           /* 0 is Q_KEY_CODE_UNMAPPED */
 } c5_host_keys[] = {
     { '0', { Q_KEY_CODE_0, Q_KEY_CODE_KP_0 } }, { '1', { Q_KEY_CODE_1, Q_KEY_CODE_KP_1 } },
     { '2', { Q_KEY_CODE_2, Q_KEY_CODE_KP_2 } }, { '3', { Q_KEY_CODE_3, Q_KEY_CODE_KP_3 } },
@@ -932,6 +1180,7 @@ static const struct {
     { 0xb4, { Q_KEY_CODE_HOME, Q_KEY_CODE_MENU } },                /* menu */
     { 0xa4, { Q_KEY_CODE_F1 } }, { 0xa5, { Q_KEY_CODE_F2 } },      /* left and right selection */
     { 0xc4, { Q_KEY_CODE_F3 } }, { 0xc5, { Q_KEY_CODE_F4 } },      /* call, end */
+    { C5_KEY_POWER, { Q_KEY_CODE_F8, Q_KEY_CODE_POWER } },
     { 0xe4, { Q_KEY_CODE_F5 } }, { 0xec, { Q_KEY_CODE_F6 } }, { 0xf2, { Q_KEY_CODE_F7 } },
     { 0xab, { Q_KEY_CODE_F9, Q_KEY_CODE_AUDIOMUTE } },
     { 0xa2, { Q_KEY_CODE_PGUP, Q_KEY_CODE_VOLUMEUP } }, { 0xa3, { Q_KEY_CODE_PGDN, Q_KEY_CODE_VOLUMEDOWN } },
@@ -954,6 +1203,10 @@ static void c5_key_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
                 }
             }
         }
+        if (c5_host_keys[k].code == C5_KEY_POWER || c5_host_keys[k].code == 0xc5) {
+            c5_power_key(key->down);
+        }
+        return;
     }
 }
 
@@ -1961,6 +2214,7 @@ static void nokia_c5_init(MachineState *machine)
     for (int n = 0; n <= C5_NTIMER; n++) {
         c5_timer[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_timer_expire, (void *)(intptr_t)n);
     }
+    c5_pcm_init(machine);
     c5_dsp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_dsp_step, NULL);
     static MemoryRegion hole;
     memory_region_init_io(&hole, NULL, &c5_hole_ops, NULL, "c5.hole", C5_SDRAM_BASE);
@@ -2201,6 +2455,7 @@ static void nokia_c5_machine_init(MachineClass *mc)
     mc->default_ram_size = 256 * MiB;
     mc->default_ram_id = "c5.sdram";
     mc->ignore_memory_transaction_failures = false;
+    machine_add_audiodev_property(mc);
     object_class_property_add_str(OBJECT_CLASS(mc), "security-test", c5_get_security_test, c5_set_security_test);
     object_class_property_set_description(OBJECT_CLASS(mc), "security-test",
         "real (default), or pass: ignore the failed security self-test of the cellular software");
