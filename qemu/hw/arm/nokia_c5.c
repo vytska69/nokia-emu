@@ -33,6 +33,8 @@
 #include "qemu/timer.h"
 #include "qemu/host-utils.h"
 #include "exec/address-spaces.h"
+#include "sysemu/blockdev.h"
+#include "sysemu/block-backend.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "cpu.h"
@@ -53,7 +55,8 @@
  */
 #define C5_ROM_PHYS     0x10900000
 #define C5_ROM_SIZE     0x04000000   /* iRomSize: C5 0x2f00000, E52 0x3300000 */
-#define C5_STUB_BASE    0x00000000
+#define C5_STUB_BASE    0xffff0000   /* in the mask ROM, at the high reset vector */
+#define C5_NAND_BASE    0x00000000
 #define C5_L2CC_BASE    0x20500000
 #define C5_BOOTROM_BASE 0xfffd0000
 #define C5_SHAM_BASE    0x20024400
@@ -75,7 +78,6 @@
 
 typedef struct {
     MemoryRegion sram;
-    MemoryRegion stub;
     MemoryRegion bootrom;
 } NokiaC5State;
 
@@ -1093,6 +1095,190 @@ static const MemoryRegionOps c5_hole_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * The flash: a Samsung OneNAND at address 0 (registers as in Linux include/linux/mtd/onenand_regs.h). mednand.pdd (0x800d1080)
+ * knows a list of them (0xc8005b30); which one the C5 has is not known. The firmware's flash layout ends at 0x0fa40000, which
+ * fits a 2 Gbit chip: 2048 blocks of 64 pages of 2048 + 64 bytes, device 0x0040 version 0x0100, assumed.
+ *   bytes 0x00000 boot RAM (1 KiB), 0x00400 and 0x00c00 the two data RAMs (2 KiB each); 0x10000 their spare areas (32, 64, 64
+ *   bytes, 16 for each sector); 0x1e000 registers, 16 bits each
+ * Contents come from -drive if=mtd: 2112 bytes per page, data then spare. Without one the flash is blank. Operations finish at
+ * once; the ECC is not calculated and always good.
+ */
+#define C5_NAND_PAGE    2112
+#define C5_NAND_PAGES   64
+#define C5_NAND_BLOCKS  2048
+#define C5_NAND_SIZE    ((int64_t)C5_NAND_PAGE * C5_NAND_PAGES * C5_NAND_BLOCKS)
+static struct {
+    BlockBackend *blk;
+    MemoryRegion mr;
+    uint8_t ram[0x1400], spare[0xa0];
+    uint16_t regs[0x1000];
+    bool unlocked[C5_NAND_BLOCKS];
+} c5_nand;
+#define NREG(n)         c5_nand.regs[(n) - 0xf000]
+
+static void c5_nand_page(int block, int page, uint8_t *data, bool write)
+{
+    int64_t at = (int64_t)(block * C5_NAND_PAGES + page) * C5_NAND_PAGE;
+    if (!c5_nand.blk) {
+        memset(data, 0xff, write ? 0 : C5_NAND_PAGE);
+    } else if ((write ? blk_pwrite(c5_nand.blk, at, C5_NAND_PAGE, data, 0) : blk_pread(c5_nand.blk, at, C5_NAND_PAGE, data, 0)) < 0) {
+        error_report("nokia-c5: flash %s error, block %d page %d", write ? "write" : "read", block, page);
+    }
+}
+
+static void c5_nand_reset(void)
+{
+    uint16_t setup = NREG(0xf221);
+    memset(c5_nand.regs, 0, sizeof(c5_nand.regs));
+    NREG(0xf000) = 0x00ec;     /* manufacturer: Samsung */
+    NREG(0xf001) = 0x0040;     /* device */
+    NREG(0xf002) = 0x0100;     /* version */
+    NREG(0xf003) = 0x0800;     /* data RAM, words */
+    NREG(0xf004) = 0x0200;     /* boot RAM, words */
+    NREG(0xf005) = 0x0201;     /* data RAMs, boot RAMs */
+    NREG(0xf221) = setup ? setup : 0x40c0;
+    NREG(0xf241) = 0x8080;     /* interrupt: reset done */
+    NREG(0xf24e) = 0x0002;     /* locked */
+    memset(c5_nand.unlocked, 0, sizeof(c5_nand.unlocked));
+}
+
+static void c5_nand_command(uint16_t command)
+{
+    int block = NREG(0xf100) & (C5_NAND_BLOCKS - 1), page = (NREG(0xf107) >> 2) & 63, sector = NREG(0xf107) & 3;
+    int bsa = (NREG(0xf200) >> 8) & 15, count = NREG(0xf200) & 3;
+    uint8_t data[C5_NAND_PAGE];
+    uint16_t done = 0x8000;
+    bool failed = false;
+    count = count ? count : 4;
+    NREG(0xf240) = 0;
+    switch (command) {
+    case 0x00: case 0x13: case 0x80: case 0x1a:           /* load, load spare, program, program spare */ {
+        bool write = command & 0x88, whole = !(command & 0x13);
+        int buffer = bsa & 8 ? (bsa & 4 ? 0xc00 : 0x400) : 0, spare = bsa & 8 ? (bsa & 4 ? 0x60 : 0x20) : 0;
+        c5_nand_page(block, page, data, false);
+        for (int i = 0; i < count; i++) {
+            /* The buffer sectors wrap around within a data RAM, the flash sectors within the page. */
+            int from = (sector + i) & 3, to = bsa & 8 ? ((bsa & 3) + i) & 3 : ((bsa & 1) + i) & 1;
+            uint8_t *ram = &c5_nand.ram[buffer + 512 * to], *oob = &c5_nand.spare[spare + 16 * to];
+            if (!write) {
+                if (whole) {
+                    memcpy(ram, data + 512 * from, 512);
+                }
+                memcpy(oob, data + 2048 + 16 * from, 16);
+                continue;
+            }
+            for (int j = 0; whole && j < 512; j++) {
+                data[512 * from + j] &= ram[j];
+            }
+            for (int j = 0; j < 16; j++) {
+                data[2048 + 16 * from + j] &= oob[j];
+            }
+        }
+        if (write && (failed = !c5_nand.unlocked[block])) {
+            NREG(0xf240) = 0x4400;                        /* locked, error */
+        } else if (write) {
+            c5_nand_page(block, page, data, true);
+        }
+        done |= write ? 0x40 : 0x80;
+        break;
+    }
+    case 0x94: case 0x95:                                 /* erase */
+        if (!c5_nand.unlocked[block]) {
+            NREG(0xf240) = 0x4400;
+            failed = true;
+        } else {
+            memset(data, 0xff, sizeof(data));
+            for (int i = 0; i < C5_NAND_PAGES; i++) {
+                c5_nand_page(block, i, data, true);
+            }
+        }
+        done |= 0x20;
+        break;
+    case 0x71:                                            /* erase verify */
+        done |= 0x20;
+        break;
+    case 0x23: case 0x27: case 0x2a: case 0x2c:           /* unlock, unlock all, lock, lock tight */
+        for (int i = command == 0x27 ? 0 : NREG(0xf24c); i < C5_NAND_BLOCKS && (command == 0x27 || i <= NREG(0xf24d) || i == NREG(0xf24c)); i++) {
+            c5_nand.unlocked[i] = command == 0x23 || command == 0x27;
+        }
+        break;
+    case 0xf0: case 0xf3:
+        c5_nand_reset();
+        done |= 0x10;
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "onenand: command 0x%02x is not modelled\n", command);
+        break;
+    }
+    NREG(0xf241) |= done;
+    qemu_log_mask(LOG_UNIMP, "onenand: %02x block %d page %d sector %d bsa %x count %d%s\n", command, block, page, sector, bsa, count,
+                  failed ? " FAILED" : "");
+}
+
+static uint64_t c5_nand_read(void *opaque, hwaddr addr, unsigned size)
+{
+    if (addr < sizeof(c5_nand.ram)) {
+        return ldn_le_p(c5_nand.ram + addr, size);
+    } else if (addr >= 0x10000 && addr < 0x10000 + sizeof(c5_nand.spare)) {
+        return ldn_le_p(c5_nand.spare + addr - 0x10000, size);
+    } else if (addr >= 0x1e000) {
+        if (addr == 2 * 0xf24e) {                         /* write protection of the block in start address 1 */
+            return c5_nand.unlocked[NREG(0xf100) & (C5_NAND_BLOCKS - 1)] ? 4 : 2;
+        }
+        return ldn_le_p((uint8_t *)c5_nand.regs + addr - 0x1e000, size);
+    }
+    qemu_log_mask(LOG_UNIMP, "onenand: read 0x%05" HWADDR_PRIx "\n", addr);
+    return 0xffffffff;
+}
+
+static void c5_nand_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    if (addr < 0x400) {                                   /* boot RAM: commands without the registers */
+        if (addr == 0 && value == 0x90) {
+            stw_le_p(c5_nand.ram, NREG(0xf000));
+            stw_le_p(c5_nand.ram + 2, NREG(0xf001));
+        } else if (value == 0xf0) {
+            c5_nand_reset();
+        }
+    } else if (addr < sizeof(c5_nand.ram)) {
+        stn_le_p(c5_nand.ram + addr, size, value);
+    } else if (addr >= 0x10000 && addr < 0x10000 + sizeof(c5_nand.spare)) {
+        stn_le_p(c5_nand.spare + addr - 0x10000, size, value);
+    } else if (addr == 2 * 0xf220) {
+        NREG(0xf220) = value;
+        c5_nand_command(value);
+    } else if (addr == 2 * 0xf241) {
+        NREG(0xf241) &= value;                            /* writing 0 clears */
+    } else if (addr >= 2 * 0xf100) {
+        stn_le_p((uint8_t *)c5_nand.regs + addr - 0x1e000, size, value);
+    }
+}
+
+static const MemoryRegionOps c5_nand_ops = {
+    .read = c5_nand_read,
+    .write = c5_nand_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static void c5_nand_init(MemoryRegion *sysmem)
+{
+    DriveInfo *drive = drive_get(IF_MTD, 0, 0);
+    if (drive) {
+        c5_nand.blk = blk_by_legacy_dinfo(drive);
+        if (blk_getlength(c5_nand.blk) != C5_NAND_SIZE) {
+            error_report("nokia-c5: the flash image must have %" PRId64 " bytes", C5_NAND_SIZE);
+            exit(1);
+        }
+        blk_set_perm(c5_nand.blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE, BLK_PERM_ALL, &error_fatal);
+    }
+    c5_nand_reset();
+    memory_region_init_io(&c5_nand.mr, NULL, &c5_nand_ops, NULL, "c5.onenand", 128 * KiB);
+    memory_region_add_subregion(sysmem, C5_NAND_BASE, &c5_nand.mr);
+}
+
 static void c5_put32(uint8_t *at, uint32_t value)
 {
     at[0] = value; at[1] = value >> 8; at[2] = value >> 16; at[3] = value >> 24;
@@ -1119,6 +1305,7 @@ static void nokia_c5_init(MachineState *machine)
         .access = PL1_R, .type = ARM_CP_CONST, .resetvalue = 0,
     };
     define_one_arm_cp_reg(cpu, &dscr);
+    object_property_set_bool(OBJECT(cpu), "reset-hivecs", true, &error_fatal);
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
     c5_intc.cpu_irq = qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ);
     for (int n = 0; n < C5_NTIMER; n++) {
@@ -1139,8 +1326,7 @@ static void nokia_c5_init(MachineState *machine)
     memory_region_init_ram(&c5.sram, NULL, "c5.sram", C5_SRAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, C5_SRAM_BASE, &c5.sram);
 
-    memory_region_init_rom(&c5.stub, NULL, "c5.stub", 64 * KiB, &error_fatal);
-    memory_region_add_subregion(sysmem, C5_STUB_BASE, &c5.stub);
+    c5_nand_init(sysmem);
 
     for (size_t i = 0; i < ARRAY_SIZE(c5_windows); i++) {
         c5_window_init(c5_windows[i].name, c5_windows[i].base, c5_windows[i].size);
