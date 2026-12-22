@@ -750,7 +750,8 @@ static const MemoryRegionOps c5_vrfb_ops = {
     .write = c5_vrfb_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 1,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,
+    .impl.max_access_size = 8,
 };
 
 /* What the panel shows: the graphics layer of the last frame sent (the video layers are not drawn yet). */
