@@ -42,6 +42,8 @@
 #include "cpu.h"
 #include "exec/exec-all.h"
 #include "target/arm/cpregs.h"
+#include "crypto/aes.h"
+#include "qemu/cutils.h"
 
 #define C5_SDRAM_BASE   0x10000000   /* the bootstrap's pre-MMU debug check reads 0x10001f00 */
 #define C5_SRAM_BASE    0x30000000   /* internal SRAM: loader save area 0x30003810, stack 0x30003f00 */
@@ -1707,6 +1709,172 @@ static bool c5_dss_access(hwaddr addr, bool write, uint32_t *value)
  */
 #define C5_SECURE       0xfe0
 static uint32_t c5_secure_arguments, c5_secure_result;
+/* what the monitor gives the normal world besides r0: r4 (1 done, 4 call function r0 with r1-r3 and resume with command 3), r1-r3 */
+static uint32_t c5_secure_reply[4];
+
+#include "nokia_c5_pa.c.inc"
+
+/*
+ * -M nokia-c5,secure-apps=on[,secure-key=FILE]: run the firmware's secure applications (nokia_c5_pa.c.inc). FILE holds the 32-byte
+ * random key of this virtual phone and is made at the first start; without it the key lasts for one run.
+ */
+#define C5_APPS     0x103d0000
+static struct {
+    bool on, ready, stopped;
+    char *key;
+    uint32_t function, store;           /* the normal world's callback and store buffer, command 0x13 */
+    enum { C5_PA_IDLE, C5_PA_ALLOC, C5_PA_FREE, C5_PA_SAVE } wait;
+    uint32_t buffer[4], buffers;        /* shared buffers given to the application in this call */
+} c5_pa;
+
+static bool c5_pa_guest(uint32_t addr, void *buf, uint32_t length, bool write)
+{
+    if (addr < C5_SDRAM_BASE || length > current_machine->ram_size ||
+        addr - C5_SDRAM_BASE > current_machine->ram_size - length) {
+        return false;
+    }
+    cpu_physical_memory_rw(addr, buf, length, write);
+    return true;
+}
+
+static void c5_pa_random(void *buf, uint32_t length)
+{
+    qemu_guest_getrandom_nofail(buf, length);
+}
+
+static void c5_pa_log(const char *text)
+{
+    qemu_log_mask(LOG_UNIMP, "secure app: %s\n", text);
+}
+
+static void c5_pa_init(void)
+{
+    g_autofree char *data = NULL;
+    gsize length = 0;
+    pa.guest = c5_pa_guest;
+    pa.random = c5_pa_random;
+    pa.log = c5_pa_log;
+    if (!c5_pa.on) {
+        return;
+    }
+    if (c5_pa.key && g_file_test(c5_pa.key, G_FILE_TEST_EXISTS)) {
+        g_autoptr(GError) error = NULL;
+        if (!g_file_get_contents(c5_pa.key, &data, &length, &error)) {
+            error_report("nokia-c5: %s", error->message);
+            exit(1);
+        }
+        if (length != sizeof(pa.key)) {
+            error_report("nokia-c5: %s is not a key of %zu bytes", c5_pa.key, sizeof(pa.key));
+            exit(1);
+        }
+        memcpy(pa.key, data, length);
+        return;
+    }
+    qemu_guest_getrandom_nofail(pa.key, sizeof(pa.key));
+    if (c5_pa.key && (!g_file_set_contents_full(c5_pa.key, (char *)pa.key, sizeof(pa.key), G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))) {
+        error_report("nokia-c5: cannot write %s", c5_pa.key);
+        exit(1);
+    }
+}
+
+static void c5_pa_ask(int wait, uint32_t operation, uint32_t argument)
+{
+    c5_pa.wait = wait;
+    c5_secure_result = c5_pa.function;
+    c5_secure_reply[0] = 4;
+    c5_secure_reply[1] = operation;
+    c5_secure_reply[2] = argument;
+    c5_secure_reply[3] = 0;
+}
+
+/* Go on until the application needs the normal world or is done. */
+static void c5_pa_continue(bool run)
+{
+    if (run) {
+        int state = pa_run();
+        if (state == PA_CALLBACK) {
+            c5_pa_ask(C5_PA_ALLOC, pa.callback[0], pa.callback[1]);
+            return;
+        }
+        c5_pa.stopped = state == PA_STOPPED;
+        if (!c5_pa.stopped) {
+            c5_pa.buffers = 0;
+            uint8_t store[PA_STORE];
+            if (pa.dirty && pa_store_close(store)) {
+                pa.dirty = false;
+                cpu_physical_memory_write(c5_pa.store, store, sizeof(store));
+                c5_pa_ask(C5_PA_SAVE, 3, 0);
+                return;
+            }
+        }
+    }
+    if (c5_pa.buffers) {
+        c5_pa_ask(C5_PA_FREE, 2, c5_pa.buffer[--c5_pa.buffers]);
+        return;
+    }
+    c5_pa.wait = C5_PA_IDLE;
+    c5_secure_result = c5_pa.stopped ? -1 : 1;
+    uint8_t status[8];
+    cpu_physical_memory_read(pa.args[1], status, sizeof(status));
+    qemu_log_mask(LOG_UNIMP, "secure app: %s %s, response %08x %08x, %" PRIu64 " instructions\n",
+                  c5_pa.stopped ? "stopped:" : "done", pa.why, ldl_le_p(status), ldl_le_p(status + 4), pa.steps);
+}
+
+static bool c5_pa_call(uint8_t number)
+{
+    uint32_t a[6];
+    if (number == 0x03 && c5_pa.wait != C5_PA_IDLE) {
+        /* the callback's result is in r5 itself */
+        int was = c5_pa.wait;
+        if (was == C5_PA_ALLOC) {
+            pa.r[0] = c5_secure_arguments;
+            if (c5_secure_arguments && c5_pa.buffers < ARRAY_SIZE(c5_pa.buffer)) {
+                c5_pa.buffer[c5_pa.buffers++] = c5_secure_arguments;
+            }
+        }
+        qemu_log_mask(LOG_UNIMP, "secure app: callback %d, result 0x%x\n", was, c5_secure_arguments);
+        c5_pa_continue(was == C5_PA_ALLOC);
+        return true;
+    }
+    cpu_physical_memory_read(c5_secure_arguments, a, sizeof(a));
+    for (int i = 0; i < 6; i++) {
+        a[i] = le32_to_cpu(a[i]);
+    }
+    uint8_t store[PA_STORE];
+    if (number == 0x13 && a[3] == PA_STORE && c5_pa_guest(a[2], store, sizeof(store), false)) {
+        c5_pa.function = a[1];
+        c5_pa.store = a[2];
+        int records = pa_store_open(store);
+        if (records < 0) {
+            c5_pa.ready = false;
+            warn_report("nokia-c5: the secure store is damaged or belongs to another secure-key; secure applications are off");
+            return true;                /* -1 */
+        }
+        c5_pa.ready = true;
+        qemu_log_mask(LOG_UNIMP, "secure app: store opened, %d records\n", records);
+        c5_secure_result = 1;
+        return true;
+    }
+    if (number == 0x12 && c5_pa.ready && c5_pa.wait == C5_PA_IDLE) {
+        uint8_t entry[0x20], request[16] = { 0 };
+        for (uint32_t at = C5_APPS; at < C5_APPS + 0x200; at += sizeof(entry)) {
+            cpu_physical_memory_read(at, entry, sizeof(entry));
+            if (memcmp(entry + 0x14, "PA_", 3)) {
+                break;
+            }
+            if (C5_APPS + ldl_le_p(entry) == a[1]) {
+                cpu_physical_memory_read(a[3], request, sizeof(request));
+                qemu_log_mask(LOG_UNIMP, "secure app: %.12s function 0x%02x overlay %u, request %08x %08x %08x\n", entry + 0x14,
+                              request[2], a[5], ldl_le_p(request + 4), ldl_le_p(request + 8), ldl_le_p(request + 12));
+                c5_pa.buffers = 0;
+                c5_pa.stopped = !pa_start(a[1], ldl_le_p(entry + 4), a[3], a[4], a[5]);
+                c5_pa_continue(!c5_pa.stopped);
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 static bool c5_image_valid(uint32_t image)
 {
@@ -1733,6 +1901,10 @@ static void c5_secure_call(uint32_t command)
     cpu_physical_memory_read(c5_secure_arguments, arguments, sizeof(arguments));
     uint32_t image = ldl_le_p(arguments + 4);
     c5_secure_result = -1;
+    c5_secure_reply[0] = 1;
+    if (c5_pa.on && !memcmp(id, application, sizeof(application)) && c5_pa_call(id[14])) {
+        return;
+    }
     if (!memcmp(id, application, sizeof(application)) && id[14] == 0x14 && c5_image_valid(image)) {
         c5_secure_result = 1;
     }
@@ -1755,6 +1927,9 @@ static uint64_t c5_window_read(void *opaque, hwaddr offset, unsigned size)
     hwaddr addr = w->base + offset;
     if (addr == C5_INTC_BASE + C5_SECURE) {
         return c5_secure_result;
+    }
+    if (addr > C5_INTC_BASE + C5_SECURE && addr <= C5_INTC_BASE + C5_SECURE + 0x10) {
+        return c5_secure_reply[(addr - C5_INTC_BASE - C5_SECURE) / 4 - 1];
     }
     if (addr >= C5_SHAM_BASE && addr < C5_SHAM_BASE + 0x1c) {
         uint32_t reg = addr - C5_SHAM_BASE;
@@ -2195,6 +2370,27 @@ static void c5_put32(uint8_t *at, uint32_t value)
  */
 static bool c5_security_test_pass;
 
+static bool c5_get_secure_apps(Object *obj, Error **errp)
+{
+    return c5_pa.on;
+}
+
+static void c5_set_secure_apps(Object *obj, bool value, Error **errp)
+{
+    c5_pa.on = value;
+}
+
+static char *c5_get_secure_key(Object *obj, Error **errp)
+{
+    return g_strdup(c5_pa.key);
+}
+
+static void c5_set_secure_key(Object *obj, const char *value, Error **errp)
+{
+    g_free(c5_pa.key);
+    c5_pa.key = g_strdup(value);
+}
+
 static char *c5_get_security_test(Object *obj, Error **errp)
 {
     return g_strdup(c5_security_test_pass ? "pass" : "real");
@@ -2337,13 +2533,17 @@ static void nokia_c5_init(MachineState *machine)
      */
     static const uint32_t monitor[] = {
         [0x08 / 4] = 0xea000004,   /* +08 SMC vector: b +0x20 */
-        [0x20 / 4] = 0xe59fd014,   /* +20 ldr sp, [pc, #0x14]   -> +3c */
+        [0x20 / 4] = 0xe59fd020,   /* +20 ldr sp, [pc, #0x20]   -> +48 */
         [0x24 / 4] = 0xe58d5004,   /* +24 str r5, [sp, #4] */
         [0x28 / 4] = 0xe58d4000,   /* +28 str r4, [sp] */
-        [0x2c / 4] = 0xe59d0000,   /* +2c ldr r0, [sp]          result */
-        [0x30 / 4] = 0xe3a04001,   /* +30 mov r4, #1            done */
-        [0x34 / 4] = 0xe1b0f00e,   /* +34 movs pc, lr */
-        [0x3c / 4] = 0xc6060000 + C5_SECURE,
+        [0x2c / 4] = 0xe59d4004,   /* +2c ldr r4, [sp, #4]      1 done, 4 callback */
+        [0x30 / 4] = 0xe59d0000,   /* +30 ldr r0, [sp]          result, or the callback's address */
+        [0x34 / 4] = 0xe3540001,   /* +34 cmp r4, #1 */
+        [0x38 / 4] = 0x159d1008,   /* +38 ldrne r1, [sp, #8] */
+        [0x3c / 4] = 0x159d200c,   /* +3c ldrne r2, [sp, #0xc] */
+        [0x40 / 4] = 0x159d3010,   /* +40 ldrne r3, [sp, #0x10] */
+        [0x44 / 4] = 0xe1b0f00e,   /* +44 movs pc, lr */
+        [0x48 / 4] = 0xc6060000 + C5_SECURE,
     };
     for (size_t i = 0; i < ARRAY_SIZE(monitor); i++) {
         uint16_t *at = &bootrom[(C5_MONITOR - 0x1000) / 2 + 2 * i];
@@ -2375,6 +2575,7 @@ static void nokia_c5_init(MachineState *machine)
         c5_ignore_startup_check();
     }
 
+    c5_pa_init();
     c5_keypad_init(machine->kernel_filename);
 
     /* The loader stub: L2 Aux Control and enable, MVBAR (the monitor below), r2 = record list, r0 = r1 = r3 = 0, then the ROM. */
@@ -2536,6 +2737,12 @@ static void nokia_c5_machine_init(MachineClass *mc)
     object_class_property_add_str(OBJECT_CLASS(mc), "security-test", c5_get_security_test, c5_set_security_test);
     object_class_property_set_description(OBJECT_CLASS(mc), "security-test",
         "real (default), or pass: ignore the failed security self-test of the cellular software");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "secure-apps", c5_get_secure_apps, c5_set_secure_apps);
+    object_class_property_set_description(OBJECT_CLASS(mc), "secure-apps",
+        "run the secure applications of the firmware with this virtual phone's own key and store (default off)");
+    object_class_property_add_str(OBJECT_CLASS(mc), "secure-key", c5_get_secure_key, c5_set_secure_key);
+    object_class_property_set_description(OBJECT_CLASS(mc), "secure-key",
+        "file with this virtual phone's random key, made at the first start (default: a new key for every run)");
 }
 
 DEFINE_MACHINE("nokia-c5", nokia_c5_machine_init)
