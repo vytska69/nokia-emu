@@ -51,6 +51,8 @@
 #define C5_ISA_AREA     (0x280000)     /* the cellular software's memory at the top of SDRAM (bootstrap 0x80002040) */
 #define C5_RAMDRIVE_SIZE (2 * MiB)     /* assumed */
 #define C5_RAMDRIVE     0x18000000     /* assumed: free SDRAM, clear of the ROM, ISA image and the top areas */
+#define C5_MDI          (C5_RAMDRIVE + C5_RAMDRIVE_SIZE)
+#define C5_MDI_SIZE     (256 * KiB)
 #define C5_BOOTROM_LINEAR 0xc6070000   /* where the kernel maps it (ISA software calls 0xc6071209 = 0xfffd1209) */
 #define C5_MONITOR      0x1300         /* monitor vectors, offset in the boot ROM */
 /* 8 ways of 32 KiB = 256 KiB: an assumption (the RAPU's L2 size is not documented); the kernel only needs a valid geometry. */
@@ -770,7 +772,7 @@ static void nokia_c5_init(MachineState *machine)
          * fills 5 (+0xc = internal SRAM, 0xc6018000) and 0x12 (+8 = mask ROM services, 0xc6071200) itself; their loader
          * contents are not known, so they are empty here.
          */
-        0x05, 16, 0, 0,
+        0x05, 16, 0x4000, 0,           /* "pdram": hw_mdi_rap.c (0xc63c8dd0) wants 16 KiB or more */
         0x12, 12, 0,
         0x15, 12, 0,
     };
@@ -790,6 +792,17 @@ static void nokia_c5_init(MachineState *machine)
     c5_put32(rec + at + 4, 16);
     c5_put32(rec + at + 8, C5_RAMDRIVE_SIZE);
     c5_put32(rec + at + 12, C5_RAMDRIVE);
+    at += 16;
+
+    /*
+     * Record 0x10: the memory shared with the DSP (MDI, hal_mdi.c 0xc63c82e4): +8 size, at least 256 KiB, +0xc base. ecust.dll
+     * (0x800a0520) maps it and puts the linear address in the record. Its place in the phone is not known; it follows the
+     * RAM drive here, and the bootstrap keeps it out of the kernel's pages too.
+     */
+    c5_put32(rec + at, 0x10);
+    c5_put32(rec + at + 4, 16);
+    c5_put32(rec + at + 8, C5_MDI_SIZE);
+    c5_put32(rec + at + 12, C5_MDI);
     at += 16;
 
     /*
