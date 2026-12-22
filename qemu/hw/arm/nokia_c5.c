@@ -33,6 +33,8 @@
 #include "qemu/timer.h"
 #include "qemu/host-utils.h"
 #include "exec/address-spaces.h"
+#include "ui/console.h"
+#include "ui/pixel_ops.h"
 #include "cpu.h"
 #include "target/arm/cpregs.h"
 
@@ -286,6 +288,9 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     }
     if (addr == 0x20032868) {
         return 1;                      /* OMAP2 MMC controller (memory card), SYSS: reset done (epbusmv.dll 0x8013a490) */
+    }
+    if (addr == 0x20042c40) {
+        return 0;                      /* cpumonitor.dll's measurement, started with 1 here: finished (0x80112efc) */
     }
     switch (addr) {
     /*
@@ -671,6 +676,188 @@ static void c5_sham_write(uint32_t reg, uint32_t value)
 }
 
 /*
+ * Display: TI's OMAP2 display controller (DISPC, 0x20024800, IRQ 0x92) and remote frame buffer interface (RFBI, 0x20025800),
+ * register for register (Linux drivers/video/fbdev/omap2/omapfb/dss/dispc.c, rfbi.c), driven by d_display.ldd.
+ *   DISPC  +0x00 revision, +0x14 bit 0 (unlike TI's) in reset, 0x80174058, +0x18 interrupt status (write 1 to clear), +0x1c enable, +0x40 control (bit 0 LCD
+ *          on, 5 load the shadow registers, 11 stall mode for the RFBI), +0x70 pixel clock dividers
+ *   RFBI   +0x40 control (bit 0 on, 4 start), +0x44 pixels to send
+ * With a stalled output a frame is sent once: then the LCD bit clears and the frame-done interrupt (bit 0) comes.
+ */
+#define C5_DISPC_BASE   0x20024800
+#define C5_RFBI_BASE    0x20025800
+static struct {
+    uint32_t dispc[0x400 / 4], rfbi[0x100 / 4];
+    QEMUTimer *frame;
+    QemuConsole *console;
+} c5_dss = { .dispc = { [0x00 / 4] = 0x20, [0x70 / 4] = 0x00010002 } };   /* OMAP2420 values, assumed */
+
+/*
+ * Rotation engine (TI's VRFB, OMAP3 SMS): context n has its control at 0x08000180 + 0x10 n (bits 1:0 log2 of the pixel size),
+ * its size (height 26:16, width 10:0) at +4 and its memory (counted from the start of SDRAM) at +8. The image is seen through
+ * four views, turned 0, 90, 180 and 270 degrees, each 16 MiB with 2048 pixels per line; the kernel uses context 3 at
+ * 0x9c000000, so contexts 0..3 start at 0x90000000. The real engine stores the image in tiles; here it is stored line by line,
+ * which only shows to software that reads the memory itself.
+ */
+#define C5_VRFB_BASE    0x90000000
+#define C5_VRFB_CTX     12
+static uint32_t c5_vrfb[C5_VRFB_CTX][4];
+
+static bool c5_vrfb_map(hwaddr offset, hwaddr *phys)
+{
+    uint32_t *ctx = c5_vrfb[offset >> 26];
+    unsigned shift = ctx[0] & 3, view = (offset >> 24) & 3;
+    unsigned width = ctx[1] & 0x7ff, height = (ctx[1] >> 16) & 0x7ff;
+    unsigned vx = (offset >> shift) & 0x7ff, vy = (offset & 0xffffff) >> (shift + 11);
+    unsigned x = view == 0 ? vx : view == 1 ? vy : view == 2 ? width - 1 - vx : width - 1 - vy;
+    unsigned y = view == 0 ? vy : view == 1 ? height - 1 - vx : view == 2 ? height - 1 - vy : vx;
+    if (x >= width || y >= height) {
+        return false;
+    }
+    *phys = C5_SDRAM_BASE + ctx[2] + ((hwaddr)(y * width + x) << shift) + (offset & ((1 << shift) - 1));
+    return true;
+}
+
+static uint64_t c5_vrfb_read(void *opaque, hwaddr offset, unsigned size)
+{
+    uint64_t value = 0;
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr phys;
+        uint8_t byte = 0;
+        if (c5_vrfb_map(offset + i, &phys)) {
+            cpu_physical_memory_read(phys, &byte, 1);
+        }
+        value |= (uint64_t)byte << (8 * i);
+    }
+    return value;
+}
+
+static void c5_vrfb_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr phys;
+        uint8_t byte = value >> (8 * i);
+        if (c5_vrfb_map(offset + i, &phys)) {
+            cpu_physical_memory_write(phys, &byte, 1);
+        }
+    }
+}
+
+static const MemoryRegionOps c5_vrfb_ops = {
+    .read = c5_vrfb_read,
+    .write = c5_vrfb_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+/* What the panel shows: the graphics layer of the last frame sent (the video layers are not drawn yet). */
+static void c5_dss_draw(void)
+{
+    const uint32_t *d = c5_dss.dispc;
+    unsigned width = (d[0x7c / 4] & 0x7ff) + 1, height = ((d[0x7c / 4] >> 16) & 0x7ff) + 1;
+    unsigned attr = d[0xa0 / 4], format = (attr >> 1) & 0xf, bytes = format == 6 ? 2 : 4;
+    unsigned gw = (d[0x8c / 4] & 0x7ff) + 1, gh = ((d[0x8c / 4] >> 16) & 0x7ff) + 1;
+    unsigned gx = d[0x88 / 4] & 0x7ff, gy = (d[0x88 / 4] >> 16) & 0x7ff;
+    hwaddr at = d[0x80 / 4];
+    if (width < 16 || height < 16) {
+        return;
+    }
+    DisplaySurface *surface = qemu_console_surface(c5_dss.console);
+    if (surface_width(surface) != width || surface_height(surface) != height) {
+        qemu_console_resize(c5_dss.console, width, height);
+        surface = qemu_console_surface(c5_dss.console);
+    }
+    memset(surface_data(surface), 0, surface_stride(surface) * height);
+    if ((attr & 1) && (format == 6 || format == 8)) {
+        for (unsigned y = 0; y < gh; y++) {
+            uint32_t *line = (uint32_t *)((uint8_t *)surface_data(surface) + (gy + y) * surface_stride(surface)) + gx;
+            for (unsigned x = 0; x < gw; x++) {
+                uint8_t pixel[4] = { 0 };
+                cpu_physical_memory_read(at, pixel, bytes);
+                if (gx + x < width && gy + y < height) {
+                    uint32_t v = ldl_le_p(pixel);
+                    line[x] = bytes == 4 ? v & 0xffffff
+                              : rgb_to_pixel32((v >> 11) << 3, ((v >> 5) & 0x3f) << 2, (v & 0x1f) << 3);
+                }
+                at += bytes + (int32_t)d[0xb0 / 4] - 1;
+            }
+            at += (int32_t)d[0xac / 4] - 1;
+        }
+    }
+    dpy_gfx_update_full(c5_dss.console);
+}
+
+static void c5_dss_refresh(void *opaque)
+{
+}
+
+static const GraphicHwOps c5_dss_console_ops = {
+    .gfx_update = c5_dss_refresh,      /* the panel keeps its picture: it changes when a frame is sent */
+};
+
+static void c5_dss_update(void)
+{
+    c5_set_irq(0x92, c5_dss.dispc[0x18 / 4] & c5_dss.dispc[0x1c / 4]);
+}
+
+static void c5_dss_frame(void *opaque)
+{
+    uint32_t *control = &c5_dss.dispc[0x40 / 4];
+    if (!(*control & 1)) {
+        return;
+    }
+    c5_dss_draw();
+    if (*control & 0x800) {
+        *control &= ~1;
+        c5_dss.rfbi[0x40 / 4] &= ~0x10;
+        c5_dss.rfbi[0x44 / 4] = 0;
+        c5_dss.dispc[0x18 / 4] |= 1;                                      /* frame done */
+    } else {
+        c5_dss.dispc[0x18 / 4] |= 2;                                      /* vertical sync */
+        timer_mod(c5_dss.frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+    }
+    c5_dss_update();
+}
+
+/* Handles an access when the address is one of the display's registers. */
+static bool c5_dss_access(hwaddr addr, bool write, uint32_t *value)
+{
+    if (addr >= C5_RFBI_BASE && addr < C5_RFBI_BASE + 0x100) {
+        uint32_t reg = addr - C5_RFBI_BASE;
+        if (write) {
+            c5_dss.rfbi[reg / 4] = *value;
+            qemu_log_mask(LOG_UNIMP, "rfbi: +%02x <- %08x\n", reg, *value);
+        } else {
+            *value = c5_dss.rfbi[reg / 4];
+        }
+    } else if (addr >= C5_DISPC_BASE && addr < C5_DISPC_BASE + 0x400) {
+        uint32_t reg = addr - C5_DISPC_BASE;
+        if (!write) {
+            *value = c5_dss.dispc[reg / 4];
+            return true;
+        }
+        qemu_log_mask(LOG_UNIMP, "dispc: +%03x <- %08x\n", reg, *value);
+        if (reg == 0x18) {
+            c5_dss.dispc[reg / 4] &= ~*value;
+        } else {
+            c5_dss.dispc[reg / 4] = *value;
+        }
+        if (reg == 0x40) {
+            c5_dss.dispc[reg / 4] &= ~0x20;
+        }
+        c5_dss_update();
+    } else {
+        return false;
+    }
+    uint32_t control = c5_dss.dispc[0x40 / 4];
+    bool ready = (control & 1) && (!(control & 0x800) || (c5_dss.rfbi[0x40 / 4] & 0x11) == 0x11);
+    if (write && ready && !timer_pending(c5_dss.frame)) {
+        timer_mod(c5_dss.frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 100);
+    }
+    return true;
+}
+
+/*
  * Calls into the secure environment. command and arguments are physical addresses; the command is a 12-byte application ID and
  * a number at +0xe. Number 0x14 of hal_sec_cmt_api.c (0xc636877a) checks a program image: arguments {flags, image}. An image
  * has a 0x400-byte header: magic, +0x20 length - 1, +0x24 SHA-1 of what follows the header, then signatures. The hash is
@@ -728,6 +915,10 @@ static uint64_t c5_window_read(void *opaque, hwaddr offset, unsigned size)
         *taken = true;
         return got;
     }
+    uint32_t dss;
+    if (c5_dss_access(addr & ~3, false, &dss)) {
+        return extract32(dss, (offset & 3) * 8, size * 8);
+    }
     uint32_t word = c5_status(addr & ~3, w->regs[offset >> 2]);
     c5_i2c_access(addr & ~3, false, &word, 0);
     if (!w->seen[offset >> 2]) {
@@ -757,6 +948,13 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
             uint8_t c = value >> (8 * i);
             fputc(c >= 0x20 && c < 0x7f ? c : ' ', stderr);
         }
+    }
+    if (addr >= 0x08000180 && addr < 0x08000180 + 0x10 * C5_VRFB_CTX) {
+        c5_vrfb[(addr - 0x08000180) >> 4][(addr >> 2) & 3] = value;
+    }
+    uint32_t dss = value;
+    if (c5_dss_access(addr & ~3, true, &dss)) {
+        return;
     }
     if (addr == C5_INTC_BASE + C5_SECURE) {
         c5_secure_call(value);
@@ -894,6 +1092,11 @@ static void nokia_c5_init(MachineState *machine)
     for (int n = 0; n < C5_NTIMER; n++) {
         c5_timer[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_timer_expire, (void *)(intptr_t)n);
     }
+    static MemoryRegion vrfb;
+    memory_region_init_io(&vrfb, NULL, &c5_vrfb_ops, NULL, "c5.vrfb", 256 * MiB);
+    memory_region_add_subregion(sysmem, C5_VRFB_BASE, &vrfb);
+    c5_dss.console = graphic_console_init(NULL, 0, &c5_dss_console_ops, NULL);
+    c5_dss.frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_dss_frame, NULL);
     object_unref(OBJECT(cpu));
 
     memory_region_add_subregion(sysmem, C5_SDRAM_BASE, machine->ram);
