@@ -1,0 +1,17 @@
+# Firmware is the user's own and Nokia's copyright: never committed.
+firmware/
+*.fpsx
+*.rofs
+*.rpkg
+*.img
+*.bin
+*.rom
+*.c00
+*.v01
+*.v02
+*.v03
+# Build and tool output
+build/
+out/
+__pycache__/
+*.pyc
