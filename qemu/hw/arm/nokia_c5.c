@@ -227,6 +227,19 @@ typedef struct {
 } C5Window;
 
 /* Status bits the firmware polls, found by tracing where it spins. */
+/*
+ * Clock and power registers from 0x20033080: groups of 0x10 with the state at +0, "set bits" at +4 and "clear bits" at +8.
+ * The CPU clock as karap.dll (0x8009af8c) computes it and power_resources.dll (0x800aafc4, 0x800aaec0) switches it:
+ *   0x20033090 bit 4   0 = PLL 1 (0x20032604), 1 = PLL 2 (0x20032644, set to 192 MHz by ecust.dll)
+ *   0x200330b0 bit 10  doubles the PLL 1 clock
+ *   0x20033100 bit 7   PLL 1 off
+ * A PLL gives 38.4 MHz x M / (N + 1) with M in bits 15:5 and N in bits 4:0.
+ */
+#define C5_CLOCK_BASE   0x20033080
+#define C5_CLOCK_END    0x200331f0
+#define C5_PLL(m, n)    ((m) << 5 | (n))
+static bool c5_pll1_off;
+
 static uint32_t c5_status(hwaddr addr, uint32_t value)
 {
     if (addr == C5_INTC_BASE + 0x08) {
@@ -279,14 +292,15 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     case 0x2003264c:          /* PLL control (ecust.dll 0x800a1970): bit 4 = locked */
         return value | 0x10;
     /*
-     * ARM clock source (karap.dll 0x8009af8c computes the CPU clock as 38.4 MHz x M / (N + 1) from the selected PLL and the
-     * power resource manager faults unless it is one of the performance levels): 0x20033090 bit 4 selects PLL path 2 and
-     * 0x20033130 bit 14 says that path runs from the PLL at 0x20032644 that ecust.dll programs, as the loader leaves them.
+     * ARM clock, see C5_CLOCK_BASE: PLL 2 is always locked and usable (0x20033130 bit 14); PLL 1 is locked (0x200331f0 bit 3)
+     * and usable (0x20033120 bit 1) unless it is switched off.
      */
-    case 0x20033090:
-        return value | 0x10;
     case 0x20033130:
         return value | 0x4000;
+    case 0x20033120:
+        return value | (c5_pll1_off ? 0 : 0x2);
+    case 0x200331f0:
+        return value | (c5_pll1_off ? 0 : 0x8);
     case 0x40000014:          /* XTI trace controller status (bootstrap 0x80001cd4, kernel): bit 1 = idle / ready */
         return value | 0x2;
     }
@@ -782,6 +796,13 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     uint32_t i2c = value;
     c5_i2c_access(addr & ~3, true, &i2c, slave);
     value = i2c;
+    if (addr >= C5_CLOCK_BASE && addr < C5_CLOCK_END && ((addr & 0xf) == 4 || (addr & 0xf) == 8)) {
+        uint32_t *state = &w->regs[(offset & ~0xf) >> 2];
+        *state = (addr & 0xf) == 4 ? *state | value : *state & ~value;
+        if ((addr & ~0xf) == 0x20033100) {
+            c5_pll1_off = *state & 0x80;
+        }
+    }
     uint32_t *reg = &w->regs[offset >> 2];
     *reg = deposit32(*reg, (offset & 3) * 8, size * 8, value);
     if (!(w->seen[offset >> 2] & 2)) {
@@ -805,6 +826,10 @@ static void c5_window_init(const char *name, hwaddr base, uint64_t size)
     w->base = base;
     w->regs = g_new0(uint32_t, size / 4);
     w->seen = g_new0(uint8_t, size / 4);
+    if (base <= 0x20032604 && 0x20032604 - base < size) {
+        /* The power resource manager starts out assuming PLL 1; the loader must have set it to one of the levels. */
+        w->regs[(0x20032604 - base) >> 2] = C5_PLL(82, 6);
+    }
     memory_region_init_io(&w->mr, NULL, &c5_window_ops, w, name, size);
     memory_region_add_subregion(get_system_memory(), base, &w->mr);
 }
@@ -987,15 +1012,14 @@ static void nokia_c5_init(MachineState *machine)
     /*
      * Record 0x1b: the CPU performance levels the power resource manager's EPerformance resource is built from
      * (power_resources.dll 0x800ab26c; without it the manager's thread dies and dma.dll faults "DMAPSL 1726"). Level i has its
-     * clock in Hz at +0x18 + 36 i and two 16-bit values at +0x1c and +0x1e; a zero clock ends the list. The current clock
-     * (karap.dll 0x8009af8c, from the PLLs) must be one of them. The real table is made by the loader from the phone's PMM
-     * data; these levels are: the 192 MHz the PLL is programmed to here, the 449.83 MHz (38.4 MHz x 82 / 7) level the code
-     * names, and the C5's 600 MHz. The 16-bit values (voltages in mV, assumed) are placeholders.
+     * clock in Hz at +0x18 + 36 i and the PLL 1 multiplier M and divider N, 16 bits each, at +0x1c and +0x1e; a zero clock ends
+     * the list. The current clock must be one of them. The real table is made by the loader from the phone's PMM data; these
+     * levels are the two the code names, 192 MHz (PLL 2, 0x800ab73c) and 449.83 MHz (0x800ab3e0), and the C5's 600 MHz.
      */
     static const struct { uint32_t hz; uint16_t a, b; } levels[] = {
-        { 192000000, 1000, 1000 },
-        { 449828571, 1100, 1100 },
-        { 600000000, 1200, 1200 },
+        { 192000000, 15, 2 },
+        { 449828571, 82, 6 },
+        { 600000000, 125, 7 },
     };
     uint8_t *r = rec + at;
     size_t len = 0x18 + 36 * ARRAY_SIZE(levels) + 4;
