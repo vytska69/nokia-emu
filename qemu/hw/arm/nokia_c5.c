@@ -493,10 +493,17 @@ static bool c5_i2c_access(hwaddr addr, bool write, uint32_t *value, uint32_t sla
  *   +0x2c bit count. 8 devices of 32 registers of 16 bits; transfers finish at once here.
  * Device 1 is the power ASIC ("Gazoo"). Its register 0 is the ID: type 12:8, major 7:4, minor 3:0. The software
  * (em_hal_gazoo.c, 0xc633444c) accepts type 0x0c up to 3.5 and type 0x10 4.0; which one the C5 has is not known and 0x0c 3.5 is
- * used. The other registers only keep what is written.
+ * used. Register 8 is the ADC (hw_ad.c 0xc63ea81c): bit 10 on, channel 15:11, result 9:0. The other registers only keep what
+ * is written.
+ *
+ * Channel 8 is the battery voltage. The software's default calibration (em_hal_adc_cal.c 0xc6335330, table 0xc6663c38) makes
+ * it (raw * 1.3169 + 8) * 1.5531 + 2686 mV, and em_boot.c (0xc63281e4) powers the phone off under 2850 mV. 588 is 3.9 V.
+ * The other channels read 0 and are logged.
  */
 #define C5_CBUS_BASE    0x20030700
+#define C5_ADC_VBAT     8
 static uint16_t c5_cbus[8][32] = { [1][0] = 0x0c35 };
+static const uint16_t c5_adc[32] = { [C5_ADC_VBAT] = 588 };
 
 static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
 {
@@ -505,6 +512,15 @@ static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
                   write ? data & 0xffff : *reg);
     if (write && (command & 0x1f)) {
         *reg = data;
+    }
+    if (((command >> 6) & 7) == 1 && (command & 0x1f) == 8) {
+        static uint32_t logged;
+        uint32_t channel = *reg >> 11;
+        if (!write && (*reg & 0x400) && !c5_adc[channel] && !(logged & (1u << channel))) {
+            logged |= 1u << channel;
+            qemu_log_mask(LOG_UNIMP, "adc: channel %u is not modelled\n", channel);
+        }
+        return (*reg & ~0x3ff) | (*reg & 0x400 ? c5_adc[channel] : 0);
     }
     return *reg;
 }
@@ -743,7 +759,11 @@ static void nokia_c5_init(MachineState *machine)
     static const uint32_t words[] = {
         4, 16, 0, C5_SDRAM_BASE,       /* RAM bank: +8 size (filled below), +0xc base (bootstrap 0x80001ad8) */
         0x16, 16, 0, 0,
-        0x0d, 12, 0,
+        /*
+         * +8 = why the phone was switched on, bits (cellular software mtc_sys.c 0xc63b7664). None set powers it off again. Bit 0
+         * leads to state 1, the ordinary start (assumed to be the power key).
+         */
+        0x0d, 12, 1,
         0x0a, 12, C5_TOC,
         /*
          * ecust.dll (0x800a04dc) faults "RapidoVariant 0x2e0" unless types 5, 0xa, 0x12, 0x15 and 0x16 are all present. It
