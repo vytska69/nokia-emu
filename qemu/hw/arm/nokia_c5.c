@@ -89,6 +89,9 @@ static const struct {
  *   +0x10  write n: disable source n; 0xffffffff disables all (0x8009b3c4, 0x8009b4ec)
  *   +0x20/+0x24  source select / priority 0..7 (0x8009b400)
  *   +0x48/+0x50  the same two for FIQ (nothing is routed to FIQ here)
+ *   +0x88  write: lock IRQs, +0x8c write: unlock, +0x90 the lock count. The cellular software brackets its critical sections
+ *          with the two (0xc63d75ba / 0xc63d75ac) and nests them, so they are taken to count; the kernel reads and writes
+ *          +0x90 when it switches to and from the cellular software (0x8009a2f4, 0x8009a3b8).
  * 421 sources (0..0x1a4). Sources are level-triggered: the peripheral clears its own request (Interrupt::Clear is empty).
  * The five blocks at 0x20033400 (+0x14 disable all, +0x3c vector) are handled the same way: no source pending, so -1.
  */
@@ -98,6 +101,7 @@ static struct {
     qemu_irq cpu_irq;
     uint8_t enabled[C5_NIRQ];
     uint8_t level[C5_NIRQ];
+    uint32_t lock;
 } c5_intc;
 
 static int c5_intc_vector(void)
@@ -112,7 +116,7 @@ static int c5_intc_vector(void)
 
 static void c5_intc_update(void)
 {
-    qemu_set_irq(c5_intc.cpu_irq, c5_intc_vector() >= 0);
+    qemu_set_irq(c5_intc.cpu_irq, !c5_intc.lock && c5_intc_vector() >= 0);
 }
 
 static void c5_set_irq(int n, int level)
@@ -129,6 +133,20 @@ static void c5_intc_enable(uint32_t n, bool on)
         c5_intc.enabled[n] = on;
     }
     c5_intc_update();
+}
+
+/*
+ * Software interrupts (karap.dll 0x8009a788 raise, 0x8009a7b4 clear, 0x8009a7e0 pending): 0x20040284 sets and 0x20040288 clears
+ * bits of 0x20040280. Bits 12 and 13 are interrupts 0x1e and 0x1f. sisa_wrapper.dll runs every call into the cellular software
+ * from the handler of 0x1e (0x80102550).
+ */
+static uint32_t c5_swi;
+
+static void c5_swi_set(uint32_t value)
+{
+    c5_swi = value;
+    c5_set_irq(0x1e, (c5_swi >> 12) & 1);
+    c5_set_irq(0x1f, (c5_swi >> 13) & 1);
 }
 
 /*
@@ -179,6 +197,12 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
 {
     if (addr == C5_INTC_BASE + 0x08) {
         return c5_intc_vector();
+    }
+    if (addr == C5_INTC_BASE + 0x90) {
+        return c5_intc.lock;
+    }
+    if (addr == 0x20040280) {
+        return c5_swi;
     }
     if (addr == C5_INTC_BASE + 0x48 || (addr >= 0x20033400 && addr < 0x20033540 && (addr & 0x3f) == 0x3c)) {
         return 0xffffffff;
@@ -392,6 +416,19 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_intc_enable(value, true);
     } else if (addr == C5_INTC_BASE + 0x10) {
         c5_intc_enable(value, false);
+    } else if (addr == C5_INTC_BASE + 0x88) {
+        c5_intc.lock++;
+        c5_intc_update();
+    } else if (addr == C5_INTC_BASE + 0x8c) {
+        c5_intc.lock -= c5_intc.lock > 0;
+        c5_intc_update();
+    } else if (addr == C5_INTC_BASE + 0x90) {
+        c5_intc.lock = value;
+        c5_intc_update();
+    } else if (addr == 0x20040284) {
+        c5_swi_set(c5_swi | value);
+    } else if (addr == 0x20040288) {
+        c5_swi_set(c5_swi & ~value);
     } else if (addr == 0x200401a4 || addr == 0x200401c4) {
         c5_tick_start(value);
     } else if (addr >= C5_SEM_BASE && addr < C5_SEM_BASE + 4 * C5_NSEM) {
