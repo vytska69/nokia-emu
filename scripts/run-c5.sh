@@ -22,15 +22,26 @@ open(sys.argv[2], 'wb').write(area[at + 0x100:])
 print('rom.bin', len(area) - at - 0x100, 'bytes')
 PY
 fi
-# The cellular (ISA) software: a 0x400-byte Nokia header (magic 0x809795a3) and a raw-deflate stream. The NAND loader keeps the
-# header and inflates the rest after it; the kernel enters it at +0x1000.
-if [ ! -f "$OUT/isasw.bin" ]; then
-  python3 -I - "$(ls "$OUT"/core/SOS\*ISASW@*.bin | head -1)" "$OUT/isasw.bin" <<'PY'
-import sys, zlib
-d = open(sys.argv[1], 'rb').read()
-assert d[:4] == bytes.fromhex('a3959780'), 'not a Nokia image header'
-open(sys.argv[2], 'wb').write(d[:0x400] + zlib.decompressobj(-15).decompress(d[0x400:]))
+# The cellular (ISA) and DSP software: a 0x400-byte Nokia header (magic 0x809795a3) and a raw-deflate stream each. The phone's
+# loader keeps the header and inflates the rest after it. images.bin is an image table (0x20-byte entries: offset, size, load
+# address at +0x10, name at +0x14) with both; the load addresses are those of the flash table of contents.
+if [ ! -f "$OUT/images.bin" ]; then
+  python3 -I - "$OUT" <<'PY'
+import glob, hashlib, struct, sys, zlib
+out = sys.argv[1]
+table, body = b'', b''
+for area, name, load in (('ISASW', b'SOS-ISASW', 0x10480000), ('DSP0', b'DSP0', 0x10200000)):
+    d = open(glob.glob(out + '/core/SOS[*]' + area + '@*.bin')[0], 'rb').read()
+    assert d[:4] == bytes.fromhex('a3959780'), 'not a Nokia image header'
+    data = zlib.decompressobj(-15).decompress(d[0x400:])
+    assert hashlib.sha1(data).digest() == d[0x24:0x38], area + ': SHA-1 does not match the header'
+    image = d[:0x400] + data
+    if area == 'ISASW':
+        open(out + '/isasw.bin', 'wb').write(image)
+    table += struct.pack('<5I12s', 0x200 + len(body), len(image), 0, 0, load, name)
+    body += image + bytes(-len(image) % 0x10)
+open(out + '/images.bin', 'wb').write(table.ljust(0x200, b'\xff') + body)
 PY
 fi
-exec "$QEMU" -M nokia-c5 -kernel "$OUT/rom.bin" -initrd "$OUT/isasw.bin" -nographic -serial none -monitor none \
+exec "$QEMU" -M nokia-c5 -kernel "$OUT/rom.bin" -initrd "$OUT/images.bin" -nographic -serial none -monitor none \
   -d unimp,guest_errors -D "$OUT/qemu.log" "$@"

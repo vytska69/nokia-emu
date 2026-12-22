@@ -42,9 +42,12 @@
  * (0x800002b0) checks that its own physical PC lies in a RAM bank, reserves the image there and only then maps it at the
  * linear iRomBase 0x80000000. So the image is loaded into SDRAM and entered at its physical address with the MMU off.
  */
-#define C5_ROM_PHYS     (C5_SDRAM_BASE + 1 * MiB)
+/*
+ * Where the phone's loader puts it: the flash table of contents (core .fpsx, 0x8a9) loads SOS+CORE at 0x108ff000, SOS*ISASW at
+ * 0x10480000 and SOS*DSP0 at 0x10200000; the ROM itself is 0x1000 into the core area (0xf00 to its header, 0x100 of header).
+ */
+#define C5_ROM_PHYS     0x10900000
 #define C5_ROM_SIZE     0x04000000   /* iRomSize: C5 0x2f00000, E52 0x3300000 */
-#define C5_ISASW_PHYS   (C5_ROM_PHYS + C5_ROM_SIZE)
 #define C5_STUB_BASE    0x00000000
 #define C5_L2CC_BASE    0x20500000
 #define C5_BOOTROM_BASE 0xfffd0000
@@ -536,10 +539,54 @@ static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
 #define C5_NSEM         32
 static bool c5_sem_taken[C5_NSEM];
 
+/*
+ * Calls into the secure environment. command and arguments are physical addresses; the command is a 12-byte application ID and
+ * a number at +0xe. Number 0x14 of hal_sec_cmt_api.c (0xc636877a) checks a program image: arguments {flags, image}. An image
+ * has a 0x400-byte header: magic, +0x20 length - 1, +0x24 SHA-1 of what follows the header, then signatures. The hash is
+ * checked here; the signatures are not, as their format and root key are not known.
+ */
+#define C5_SECURE       0xfe0
+static uint32_t c5_secure_arguments, c5_secure_result;
+
+static bool c5_image_valid(uint32_t image)
+{
+    uint8_t header[0x38], digest[20];
+    gsize digest_len = sizeof(digest);
+    cpu_physical_memory_read(image, header, sizeof(header));
+    uint32_t end = ldl_le_p(header + 0x20) + 1;
+    if (ldl_le_p(header) != 0x809795a3 || end <= 0x400 || end > 16 * MiB) {
+        return false;
+    }
+    g_autofree uint8_t *body = g_malloc(end - 0x400);
+    cpu_physical_memory_read(image + 0x400, body, end - 0x400);
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA1);
+    g_checksum_update(sum, body, end - 0x400);
+    g_checksum_get_digest(sum, digest, &digest_len);
+    return memcmp(digest, header + 0x24, sizeof(digest)) == 0;
+}
+
+static void c5_secure_call(uint32_t command)
+{
+    static const uint8_t application[12] = { 0xab, 0x0f, 0xbd, 0x96, 0xaf, 0x2a, 0xc2, 0x71, 0xd2, 0x62, 0x64, 0xaf };
+    uint8_t id[16], arguments[8];
+    cpu_physical_memory_read(command, id, sizeof(id));
+    cpu_physical_memory_read(c5_secure_arguments, arguments, sizeof(arguments));
+    uint32_t image = ldl_le_p(arguments + 4);
+    c5_secure_result = -1;
+    if (!memcmp(id, application, sizeof(application)) && id[14] == 0x14 && c5_image_valid(image)) {
+        c5_secure_result = 1;
+    }
+    qemu_log_mask(LOG_UNIMP, "secure: %08x %08x %08x %08x (0x%08x) -> %d\n", ldl_be_p(id), ldl_be_p(id + 4), ldl_be_p(id + 8),
+                  ldl_be_p(id + 12), image, (int)c5_secure_result);
+}
+
 static uint64_t c5_window_read(void *opaque, hwaddr offset, unsigned size)
 {
     C5Window *w = opaque;
     hwaddr addr = w->base + offset;
+    if (addr == C5_INTC_BASE + C5_SECURE) {
+        return c5_secure_result;
+    }
     if (addr >= C5_SEM_BASE && addr < C5_SEM_BASE + 4 * C5_NSEM) {
         bool *taken = &c5_sem_taken[(addr - C5_SEM_BASE) >> 2];
         uint32_t got = !*taken;
@@ -575,6 +622,14 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
             uint8_t c = value >> (8 * i);
             fputc(c >= 0x20 && c < 0x7f ? c : ' ', stderr);
         }
+    }
+    if (addr == C5_INTC_BASE + C5_SECURE) {
+        c5_secure_call(value);
+        return;
+    }
+    if (addr == C5_INTC_BASE + C5_SECURE + 4) {
+        c5_secure_arguments = value;
+        return;
     }
     if (addr == C5_INTC_BASE + 0x0c) {
         c5_intc_enable(value, true);
@@ -696,13 +751,19 @@ static void nokia_c5_init(MachineState *machine)
      * in r0; 2..5 = callbacks into the normal world) and anything else ends in a hang (0xc636aac4).
      *
      * The secure environment and its signed applications are not emulated, and their answers (lock states, device
-     * identities) are not invented: every call returns "done" with an error, as on a phone whose secure side refused it.
+     * identities) are not invented: a call returns "done" with an error, as on a phone whose secure side refused it. The one
+     * command answered is the check of a program image, and that check is made (c5_secure_call): the vectors hand r4 (command)
+     * and r5 (arguments) to it through a register of ours in the interrupt controller's page, which both callers have mapped.
      */
     static const uint32_t monitor[] = {
         [0x08 / 4] = 0xea000004,   /* +08 SMC vector: b +0x20 */
-        [0x20 / 4] = 0xe3a04001,   /* +20 mov r4, #1        done */
-        [0x24 / 4] = 0xe3e00000,   /* +24 mvn r0, #0        error */
-        [0x28 / 4] = 0xe1b0f00e,   /* +28 movs pc, lr */
+        [0x20 / 4] = 0xe59fd014,   /* +20 ldr sp, [pc, #0x14]   -> +3c */
+        [0x24 / 4] = 0xe58d5004,   /* +24 str r5, [sp, #4] */
+        [0x28 / 4] = 0xe58d4000,   /* +28 str r4, [sp] */
+        [0x2c / 4] = 0xe59d0000,   /* +2c ldr r0, [sp]          result */
+        [0x30 / 4] = 0xe3a04001,   /* +30 mov r4, #1            done */
+        [0x34 / 4] = 0xe1b0f00e,   /* +34 movs pc, lr */
+        [0x3c / 4] = 0xc6060000 + C5_SECURE,
     };
     for (size_t i = 0; i < ARRAY_SIZE(monitor); i++) {
         uint16_t *at = &bootrom[(C5_MONITOR - 0x1000) / 2 + 2 * i];
@@ -839,23 +900,31 @@ static void nokia_c5_init(MachineState *machine)
      * The bootstrap asks for "SOS-ISASW" (modem software, optional: skipped when absent); SOS-CORE1/2, SOS-USER, SOS-EXT0 are
      * named next to it. Empty for now: only the end marker.
      */
-    static uint8_t toc[0x40];
+    static uint8_t toc[0x200];
     memset(toc, 0xff, sizeof(toc));
     if (machine->initrd_filename) {
         /*
-         * The cellular (ISA) software, flash area SOS*ISASW, given with -initrd: karap.dll looks it up by name ("SOS-ISASW",
-         * 0x8009bd6c) and faults "Codecheck" when it is missing. It is a Nokia container (magic 0x809795a3, checked by the
-         * bootstrap at 0x800029e0) and is loaded as flashed, after the ROM.
+         * -initrd (made by scripts/run-c5.sh) is such a table with the load address at +0x10 of each entry, followed by the
+         * images: Nokia containers (magic 0x809795a3, checked by the bootstrap at 0x800029e0), inflated after their header.
+         *   SOS-ISASW  the cellular (ISA) software; karap.dll (0x8009bd6c) faults "Codecheck" when it is missing
+         *   DSP0       the DSP software, flash area SOS*DSP0, for the cellular software's hal_mdi.c
          */
-        int size = load_image_targphys(machine->initrd_filename, C5_ISASW_PHYS, 16 * MiB);
-        if (size < 0) {
-            error_report("nokia-c5: cannot load the ISA software %s", machine->initrd_filename);
+        g_autofree gchar *pack = NULL;
+        gsize size;
+        if (!g_file_get_contents(machine->initrd_filename, &pack, &size, NULL)) {
+            error_report("nokia-c5: cannot read %s", machine->initrd_filename);
             exit(1);
         }
-        memset(toc, 0, 0x20);
-        c5_put32(toc + 0x00, C5_ISASW_PHYS - C5_TOC);
-        c5_put32(toc + 0x04, size);
-        memcpy(toc + 0x14, "SOS-ISASW", 9);
+        for (size_t e = 0; e + 0x40 <= sizeof(toc) && e + 0x20 <= size && (uint8_t)pack[e + 0x14] != 0xff; e += 0x20) {
+            uint32_t offset = ldl_le_p(pack + e), length = ldl_le_p(pack + e + 4), load = ldl_le_p(pack + e + 0x10);
+            if (offset > size || length > size - offset) {
+                error_report("nokia-c5: bad image table in %s", machine->initrd_filename);
+                exit(1);
+            }
+            memcpy(toc + e, pack + e, 0x20);
+            c5_put32(toc + e, load - C5_TOC);
+            rom_add_blob_fixed("c5.image", pack + offset, length, load);
+        }
     }
     rom_add_blob_fixed("c5.toc", toc, sizeof(toc), C5_TOC);
 }
