@@ -1,0 +1,26 @@
+#!/bin/bash
+# Build QEMU with the nokia-c5 machine.
+#   scripts/build-qemu.sh [QEMU_SRC]     (default ../qemu-src; cloned at v9.2.4 when missing)
+# Copies qemu/hw/arm/nokia_c5.c into the QEMU tree, adds its Kconfig and meson entries (idempotent), and builds arm-softmmu
+# into QEMU_SRC/build. Needs: ninja, glib-2.0, pixman, flex, bison, python3-venv (SDL2 optional for a window).
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+QEMU=${1:-$HERE/../qemu-src}
+if [ ! -d "$QEMU/.git" ]; then
+  git clone --depth 1 --branch v9.2.4 https://gitlab.com/qemu-project/qemu.git "$QEMU"
+fi
+cp "$HERE/qemu/hw/arm/nokia_c5.c" "$QEMU/hw/arm/nokia_c5.c"
+grep -q "CONFIG_NOKIA_C5" "$QEMU/hw/arm/meson.build" || \
+  echo "arm_ss.add(when: 'CONFIG_NOKIA_C5', if_true: files('nokia_c5.c'))" >> "$QEMU/hw/arm/meson.build"
+grep -q "^config NOKIA_C5" "$QEMU/hw/arm/Kconfig" || cat >> "$QEMU/hw/arm/Kconfig" <<'K'
+
+config NOKIA_C5
+    bool
+    default y
+    depends on TCG && ARM
+    select UNIMP
+K
+cd "$QEMU"
+[ -f build/build.ninja ] || ./configure --target-list=arm-softmmu --disable-docs --disable-werror --enable-sdl
+ninja -C build qemu-system-arm
+ls -la build/qemu-system-arm

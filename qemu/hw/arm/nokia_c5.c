@@ -1,0 +1,153 @@
+/*
+ * Nokia C5-00 (RM-645): Nokia RAPU "RapuYama" (RAP3) SoC with an ARM1136JF-S core.
+ *
+ * Copyright (c) 2026 nokia-emu contributors
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Everything here is read from the phone's own firmware (docs/c5-00.md in the nokia-emu repository); Nokia never documented
+ * this hardware. Stage 2: the CPU, the memories the Symbian bootstrap uses, and every peripheral window of the bootstrap's
+ * I/O map as an unimplemented device, so `-d unimp,guest_errors` names each register the firmware touches.
+ *
+ * Boot: on the phone the NAND loader copies the core ROM into memory and enters it with r2 pointing at a list of typed
+ * records (the bootstrap at the ROM start saves r0-r3 at 0x30003810 and looks records up by type: 4 = a RAM bank, 0x16, 0xd
+ * and 0xa must be present, 3 links to another list, 2 ends it; each record starts with its type and its total length).
+ * Here a small stub at address 0 plays that loader: it loads r2 with the record list this file writes into internal SRAM and
+ * jumps to the ROM's restart vector.
+ *
+ * The ROM proper (from the EPOCARM4ROM loader header + 0x100 of the SOS+CORE area) is given with -kernel and loaded at its
+ * link address 0x80000000.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/error-report.h"
+#include "qapi/error.h"
+#include "hw/boards.h"
+#include "hw/loader.h"
+#include "hw/misc/unimp.h"
+#include "exec/address-spaces.h"
+#include "cpu.h"
+
+#define C5_SDRAM_BASE   0x10000000   /* the bootstrap's pre-MMU debug check reads 0x10001f00 */
+#define C5_SRAM_BASE    0x30000000   /* internal SRAM: loader save area 0x30003810, stack 0x30003f00 */
+#define C5_SRAM_SIZE    (256 * KiB)
+/*
+ * The core ROM runs from RAM: its BTF_RomBanks (bootstrap function 3, 0x80001e4c) lists no ROM bank, and the bootstrap
+ * (0x800002b0) checks that its own physical PC lies in a RAM bank, reserves the image there and only then maps it at the
+ * linear iRomBase 0x80000000. So the image is loaded into SDRAM and entered at its physical address with the MMU off.
+ */
+#define C5_ROM_PHYS     (C5_SDRAM_BASE + 1 * MiB)
+#define C5_ROM_SIZE     0x03000000   /* iRomSize 0x2f00000, rounded up */
+#define C5_STUB_BASE    0x00000000
+#define C5_RECORDS      (C5_SRAM_BASE + 0x8100)
+#define C5_TOC          (C5_SRAM_BASE + 0x8200)   /* record 0xa: the loader's image table of contents */
+
+typedef struct {
+    MemoryRegion sram;
+    MemoryRegion stub;
+} NokiaC5State;
+
+static NokiaC5State c5;
+
+/* The RAPU peripheral windows of the bootstrap I/O map (tables at ROM 0x80001e90 / 0x80001f04). */
+static const struct {
+    const char *name;
+    hwaddr base;
+    uint64_t size;
+} c5_windows[] = {
+    { "rapu.08000000",  0x08000000, 64 * KiB },
+    { "rapu.09000000",  0x09000000, 64 * KiB },
+    { "rapu.20000000",  0x20000000, 16 * MiB },   /* 0x20010000 .. 0x20700000, chip ID 0x20030300 */
+    { "rapu.40000000",  0x40000000, 2 * MiB },    /* 0x40000000, 0x40100000 */
+    { "rapu.bootrom",   0xfffd0000, 192 * KiB },
+};
+
+static void c5_put32(uint8_t *at, uint32_t value)
+{
+    at[0] = value; at[1] = value >> 8; at[2] = value >> 16; at[3] = value >> 24;
+}
+
+static void nokia_c5_init(MachineState *machine)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    ARMCPU *cpu = ARM_CPU(cpu_create(machine->cpu_type));
+    (void)cpu;
+
+    memory_region_add_subregion(sysmem, C5_SDRAM_BASE, machine->ram);
+
+    memory_region_init_ram(&c5.sram, NULL, "c5.sram", C5_SRAM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, C5_SRAM_BASE, &c5.sram);
+
+    memory_region_init_rom(&c5.stub, NULL, "c5.stub", 64 * KiB, &error_fatal);
+    memory_region_add_subregion(sysmem, C5_STUB_BASE, &c5.stub);
+
+    for (size_t i = 0; i < ARRAY_SIZE(c5_windows); i++) {
+        create_unimplemented_device(c5_windows[i].name, c5_windows[i].base, c5_windows[i].size);
+    }
+
+    if (!machine->kernel_filename) {
+        error_report("nokia-c5: give the core ROM with -kernel (scripts/run-c5.sh makes it from the firmware)");
+        exit(1);
+    }
+    if (machine->ram_size < C5_ROM_SIZE + 32 * MiB) {
+        error_report("nokia-c5: -m must leave room for the 48 MiB core ROM");
+        exit(1);
+    }
+    if (load_image_targphys(machine->kernel_filename, C5_ROM_PHYS, C5_ROM_SIZE) < 0) {
+        error_report("nokia-c5: cannot load the ROM %s", machine->kernel_filename);
+        exit(1);
+    }
+
+    /* The loader stub: r2 = record list, r0 = r1 = r3 = 0, then the ROM's restart vector. */
+    static uint8_t stub[0x1c];
+    static const uint32_t code[] = {
+        0xe59f200c,   /* ldr r2, [pc, #12]  -> 0x14 */
+        0xe3a00000,   /* mov r0, #0 */
+        0xe3a01000,   /* mov r1, #0 */
+        0xe3a03000,   /* mov r3, #0 */
+        0xe59ff000,   /* ldr pc, [pc, #0]   -> 0x18 */
+        C5_RECORDS,
+        C5_ROM_PHYS,
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(code); i++) {
+        c5_put32(stub + 4 * i, code[i]);
+    }
+    rom_add_blob_fixed("c5.stub", stub, sizeof(stub), C5_STUB_BASE);
+
+    /* Records: {type, total length, data...}. The RAM bank lists all of SDRAM. */
+    static uint8_t rec[4 * 18];
+    static const uint32_t words[] = {
+        4, 16, 0, C5_SDRAM_BASE,       /* RAM bank: +8 size (filled below), +0xc base (bootstrap 0x80001ad8) */
+        0x16, 16, 0, 0,
+        0x0d, 12, 0,
+        0x0a, 12, C5_TOC,
+        2, 8,                          /* end */
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(words); i++) {
+        c5_put32(rec + 4 * i, words[i]);
+    }
+    c5_put32(rec + 8, machine->ram_size);
+    rom_add_blob_fixed("c5.records", rec, sizeof(words) * 1, C5_RECORDS);
+
+    /*
+     * The image table of contents (record 0xa; bootstrap 0x80002934 looks images up by name in it): 0x20-byte entries
+     * {offset from the table, size, ..., 12-byte name at +0x14}, '+' and '-' alike, ended by an entry whose name starts 0xff.
+     * The bootstrap asks for "SOS-ISASW" (modem software, optional: skipped when absent); SOS-CORE1/2, SOS-USER, SOS-EXT0 are
+     * named next to it. Empty for now: only the end marker.
+     */
+    static uint8_t toc[0x20];
+    memset(toc, 0xff, sizeof(toc));
+    rom_add_blob_fixed("c5.toc", toc, sizeof(toc), C5_TOC);
+}
+
+static void nokia_c5_machine_init(MachineClass *mc)
+{
+    mc->desc = "Nokia C5-00 (RM-645, RAPU RapuYama, ARM1136)";
+    mc->init = nokia_c5_init;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm1136");
+    mc->default_ram_size = 128 * MiB;
+    mc->default_ram_id = "c5.sdram";
+    mc->ignore_memory_transaction_failures = false;
+}
+
+DEFINE_MACHINE("nokia-c5", nokia_c5_machine_init)
