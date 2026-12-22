@@ -33,7 +33,6 @@
 #include "qemu/timer.h"
 #include "qemu/host-utils.h"
 #include "exec/address-spaces.h"
-#include "sysemu/blockdev.h"
 #include "sysemu/block-backend.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
@@ -1102,7 +1101,7 @@ static const MemoryRegionOps c5_hole_ops = {
  * fits a 2 Gbit chip: 2048 blocks of 64 pages of 2048 + 64 bytes, device 0x0040 version 0x0100, assumed.
  *   bytes 0x00000 boot RAM (1 KiB), 0x00400 and 0x00c00 the two data RAMs (2 KiB each); 0x10000 their spare areas (32, 64, 64
  *   bytes, 16 for each sector); 0x1e000 registers, 16 bits each
- * Contents come from -drive if=mtd: 2112 bytes per page, data then spare. Without one the flash is blank. Operations finish at
+ * Contents come from -drive if=none,id=flash: 2112 bytes per page, data then spare. Without one the flash is blank. Operations finish at
  * once; the ECC is not calculated and always good.
  */
 #define C5_NAND_PAGE    2112
@@ -1115,6 +1114,8 @@ static struct {
     uint8_t ram[0x1400], spare[0xa0];
     uint16_t regs[0x1000];
     bool unlocked[C5_NAND_BLOCKS];
+    bool cache;                 /* a cache read is running: the next page to hand over */
+    uint16_t cache_block, cache_address, cache_bsa;
 } c5_nand;
 #define NREG(n)         c5_nand.regs[(n) - 0xf000]
 
@@ -1142,6 +1143,7 @@ static void c5_nand_reset(void)
     NREG(0xf241) = 0x8080;     /* interrupt: reset done */
     NREG(0xf24e) = 0x0002;     /* locked */
     memset(c5_nand.unlocked, 0, sizeof(c5_nand.unlocked));
+    c5_nand.cache = false;
 }
 
 static void c5_nand_command(uint16_t command)
@@ -1151,11 +1153,30 @@ static void c5_nand_command(uint16_t command)
     uint8_t data[C5_NAND_PAGE];
     uint16_t done = 0x8000;
     bool failed = false;
+    uint16_t load = command;
     count = count ? count : 4;
     NREG(0xf240) = 0;
-    switch (command) {
+    if (command == 0x0e || command == 0x0c) {
+        /*
+         * Cache read (mednand.pdd 0x800d5b70): start addresses 3 and 4 hold the first page, 1 and 8 the page after it. Every 0x0e
+         * hands over one page and takes the address of a further one, 0x0c hands over the last. The data RAMs alternate.
+         */
+        uint16_t next_block = NREG(0xf100), next_address = NREG(0xf107);
+        bool first = !c5_nand.cache;
+        uint16_t address = first ? NREG(0xf103) : c5_nand.cache_address;
+        block = (first ? NREG(0xf102) : c5_nand.cache_block) & (C5_NAND_BLOCKS - 1);
+        page = (address >> 2) & 63;
+        sector = address & 3;
+        bsa = first ? bsa : c5_nand.cache_bsa;
+        c5_nand.cache = command == 0x0e;
+        c5_nand.cache_block = next_block;
+        c5_nand.cache_address = next_address;
+        c5_nand.cache_bsa = bsa ^ 4;
+        load = 0x00;
+    }
+    switch (load) {
     case 0x00: case 0x13: case 0x80: case 0x1a:           /* load, load spare, program, program spare */ {
-        bool write = command & 0x88, whole = !(command & 0x13);
+        bool write = load == 0x80 || load == 0x1a, whole = load == 0x00 || load == 0x80;
         int buffer = bsa & 8 ? (bsa & 4 ? 0xc00 : 0x400) : 0, spare = bsa & 8 ? (bsa & 4 ? 0x60 : 0x20) : 0;
         c5_nand_page(block, page, data, false);
         for (int i = 0; i < count; i++) {
@@ -1184,6 +1205,25 @@ static void c5_nand_command(uint16_t command)
         done |= write ? 0x40 : 0x80;
         break;
     }
+    case 0x7d: case 0x7f:                                 /* 2X program: data RAM 0 to this block, 1 to the next (the other plane) */
+        for (int plane = 0; plane < 2; plane++) {
+            int at = (block & ~1) + plane;
+            if (!c5_nand.unlocked[at]) {
+                NREG(0xf240) = 0x4400;
+                failed = true;
+                continue;
+            }
+            c5_nand_page(at, page, data, false);
+            for (int j = 0; j < 2048; j++) {
+                data[j] &= c5_nand.ram[0x400 + 0x800 * plane + j];
+            }
+            for (int j = 0; j < 64; j++) {
+                data[2048 + j] &= c5_nand.spare[0x20 + 0x40 * plane + j];
+            }
+            c5_nand_page(at, page, data, true);
+        }
+        done |= 0x40;
+        break;
     case 0x94: case 0x95:                                 /* erase */
         if (!c5_nand.unlocked[block]) {
             NREG(0xf240) = 0x4400;
@@ -1266,9 +1306,8 @@ static const MemoryRegionOps c5_nand_ops = {
 
 static void c5_nand_init(MemoryRegion *sysmem)
 {
-    DriveInfo *drive = drive_get(IF_MTD, 0, 0);
-    if (drive) {
-        c5_nand.blk = blk_by_legacy_dinfo(drive);
+    c5_nand.blk = blk_by_name("flash");
+    if (c5_nand.blk) {
         if (blk_getlength(c5_nand.blk) != C5_NAND_SIZE) {
             error_report("nokia-c5: the flash image must have %" PRId64 " bytes", C5_NAND_SIZE);
             exit(1);
