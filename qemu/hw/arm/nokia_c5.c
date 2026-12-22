@@ -1247,6 +1247,9 @@ static void c5_dss_frame(void *opaque)
         return;
     }
     c5_dss_draw();
+    c5_dss.dispc[0x18 / 4] |= (c5_dss.dispc[0xa0 / 4] & 1) << 7;              /* end of the graphics window (OMAP2 numbering) */
+    c5_dss.dispc[0x18 / 4] |= (c5_dss.dispc[0xcc / 4] & 1) << 11;             /* and of the video windows */
+    c5_dss.dispc[0x18 / 4] |= (c5_dss.dispc[0x15c / 4] & 1) << 13;
     if (*control & 0x800) {
         *control &= ~1;
         c5_dss.rfbi[0x40 / 4] &= ~0x10;
