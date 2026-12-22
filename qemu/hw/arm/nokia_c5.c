@@ -19,6 +19,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
@@ -51,6 +52,7 @@
 #define C5_STUB_BASE    0x00000000
 #define C5_L2CC_BASE    0x20500000
 #define C5_BOOTROM_BASE 0xfffd0000
+#define C5_SHAM_BASE    0x20024400
 #define C5_ISA_AREA     (0x280000)     /* the cellular software's memory at the top of SDRAM (bootstrap 0x80002040) */
 #define C5_RAMDRIVE_SIZE (2 * MiB)     /* assumed */
 #define C5_RAMDRIVE     0x18000000     /* assumed: free SDRAM, clear of the ROM, ISA image and the top areas */
@@ -261,6 +263,9 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     }
     if (addr == 0x20033350) {
         return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000 / 0x494;
+    }
+    if (addr == 0x20024034 || addr == 0x2002434c || addr == C5_SHAM_BASE + 0x64) {
+        return 1;                      /* DES, AES, SHA reset done */
     }
     switch (addr) {
     /*
@@ -540,6 +545,111 @@ static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
 static bool c5_sem_taken[C5_NSEM];
 
 /*
+ * The hash block at 0x20024400 is TI's OMAP2 SHA1/MD5 module (Linux omap-sham.c; cellular software 0xc63681de..0xc636848c):
+ *   +0x00 digest (5 words, may be written to go on with an earlier hash), +0x14 bytes hashed before, +0x18 control: bit 0
+ *   output ready, 1 input ready, 2 SHA1 (else MD5), 3 start from the initial constants, 4 last data, 31:5 length;
+ *   +0x1c..+0x58 data, +0x60 bit 1 reset, +0x64 bit 0 reset done.
+ * Next to it are the DES (0x20024000, omap-des.c) and AES (0x20024300, omap-aes.c) modules, of which only the reset works.
+ */
+static struct {
+    uint32_t digest[5], count, control, left;
+    uint8_t block[64];
+    unsigned fill;
+} c5_sham;
+
+static void c5_sha1_block(uint32_t *h, const uint8_t *p)
+{
+    uint32_t w[80], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; i++) {
+        w[i] = i < 16 ? ldl_be_p(p + 4 * i) : rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t f = i < 20 ? ((b & c) | (~b & d)) + 0x5a827999
+                   : i < 40 ? (b ^ c ^ d) + 0x6ed9eba1
+                   : i < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8f1bbcdc
+                   : (b ^ c ^ d) + 0xca62c1d6;
+        uint32_t t = rol32(a, 5) + f + e + w[i];
+        e = d; d = c; c = rol32(b, 30); b = a; a = t;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+
+static void c5_md5_block(uint32_t *h, const uint8_t *p)
+{
+    static const uint8_t shift[4][4] = { { 7, 12, 17, 22 }, { 5, 9, 14, 20 }, { 4, 11, 16, 23 }, { 6, 10, 15, 21 } };
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+    for (int i = 0; i < 64; i++) {
+        int round = i / 16;
+        uint32_t f = round == 0 ? (b & c) | (~b & d) : round == 1 ? (d & b) | (~d & c) : round == 2 ? b ^ c ^ d : c ^ (b | ~d);
+        int g = round == 0 ? i : round == 1 ? (5 * i + 1) % 16 : round == 2 ? (3 * i + 5) % 16 : (7 * i) % 16;
+        uint32_t t = a + f + (uint32_t)floor(fabs(sin(i + 1)) * 4294967296.0) + ldl_le_p(p + 4 * g);
+        a = d; d = c; c = b; b += rol32(t, shift[round][i % 4]);
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+}
+
+static void c5_sham_block(void)
+{
+    if (c5_sham.control & 4) {
+        c5_sha1_block(c5_sham.digest, c5_sham.block);
+    } else {
+        c5_md5_block(c5_sham.digest, c5_sham.block);
+    }
+    memset(c5_sham.block, 0, sizeof(c5_sham.block));
+    c5_sham.fill = 0;
+}
+
+static void c5_sham_finish(void)
+{
+    if (c5_sham.control & 0x10) {
+        uint64_t bits = (uint64_t)c5_sham.count * 8;
+        c5_sham.block[c5_sham.fill] = 0x80;
+        if (c5_sham.fill >= 56) {
+            c5_sham_block();
+        }
+        if (c5_sham.control & 4) {
+            stq_be_p(c5_sham.block + 56, bits);
+        } else {
+            stq_le_p(c5_sham.block + 56, bits);
+        }
+        c5_sham_block();
+    }
+    c5_sham.control |= 3;
+}
+
+static void c5_sham_write(uint32_t reg, uint32_t value)
+{
+    static const uint32_t start[5] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 };
+    if (reg < 0x14) {
+        c5_sham.digest[reg >> 2] = value;
+    } else if (reg == 0x14) {
+        c5_sham.count = value;
+    } else if (reg == 0x18) {
+        c5_sham.control = (value & ~3) | 2;
+        c5_sham.left = value >> 5;
+        c5_sham.fill = 0;
+        memset(c5_sham.block, 0, sizeof(c5_sham.block));
+        if (value & 8) {
+            memcpy(c5_sham.digest, start, sizeof(start));
+        }
+        if (!c5_sham.left) {
+            c5_sham_finish();
+        }
+    } else if (reg >= 0x1c && reg < 0x5c && c5_sham.left) {
+        unsigned n = MIN(4, c5_sham.left);
+        for (unsigned i = 0; i < n; i++) {
+            c5_sham.block[c5_sham.fill++] = value >> (8 * i);
+        }
+        c5_sham.left -= n;
+        c5_sham.count += n;
+        if (c5_sham.fill == sizeof(c5_sham.block)) {
+            c5_sham_block();
+        }
+        if (!c5_sham.left) {
+            c5_sham_finish();
+        }
+    }
+}
+
+/*
  * Calls into the secure environment. command and arguments are physical addresses; the command is a 12-byte application ID and
  * a number at +0xe. Number 0x14 of hal_sec_cmt_api.c (0xc636877a) checks a program image: arguments {flags, image}. An image
  * has a 0x400-byte header: magic, +0x20 length - 1, +0x24 SHA-1 of what follows the header, then signatures. The hash is
@@ -587,6 +697,10 @@ static uint64_t c5_window_read(void *opaque, hwaddr offset, unsigned size)
     if (addr == C5_INTC_BASE + C5_SECURE) {
         return c5_secure_result;
     }
+    if (addr >= C5_SHAM_BASE && addr < C5_SHAM_BASE + 0x1c) {
+        uint32_t reg = addr - C5_SHAM_BASE;
+        return reg < 0x14 ? c5_sham.digest[reg >> 2] : reg == 0x14 ? c5_sham.count : c5_sham.control;
+    }
     if (addr >= C5_SEM_BASE && addr < C5_SEM_BASE + 4 * C5_NSEM) {
         bool *taken = &c5_sem_taken[(addr - C5_SEM_BASE) >> 2];
         uint32_t got = !*taken;
@@ -625,6 +739,10 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     }
     if (addr == C5_INTC_BASE + C5_SECURE) {
         c5_secure_call(value);
+        return;
+    }
+    if (addr >= C5_SHAM_BASE && addr < C5_SHAM_BASE + 0x5c) {
+        c5_sham_write(addr - C5_SHAM_BASE, value);
         return;
     }
     if (addr == C5_INTC_BASE + C5_SECURE + 4) {
