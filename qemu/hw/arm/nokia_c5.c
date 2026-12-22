@@ -1371,13 +1371,17 @@ static void c5_sham_write(uint32_t reg, uint32_t value)
  * register for register (Linux drivers/video/fbdev/omap2/omapfb/dss/dispc.c, rfbi.c), driven by d_display.ldd.
  *   DISPC  +0x00 revision, +0x14 bit 0 (unlike TI's) in reset, 0x80174058, +0x18 interrupt status (write 1 to clear), +0x1c enable, +0x40 control (bit 0 LCD
  *          on, 5 load the shadow registers, 11 stall mode for the RFBI), +0x70 pixel clock dividers
- *   RFBI   +0x40 control (bit 0 on, 4 start), +0x44 pixels to send
+ *   RFBI   +0x40 control (bit 0 on, 4 start), +0x44 pixels to send, +0x4c command and +0x50 parameter for the panel
+ * The panel has its own picture memory and takes MIPI DCS commands: 0x2a columns and 0x2b pages (first and last, high byte first)
+ * say where the next pixels go. The driver sends only the part of the picture that has changed.
  * With a stalled output a frame is sent once: then the LCD bit clears and the frame-done interrupt (bit 0) comes.
  */
 #define C5_DISPC_BASE   0x20024800
 #define C5_RFBI_BASE    0x20025800
 static struct {
     uint32_t dispc[0x400 / 4], rfbi[0x100 / 4];
+    uint8_t command, nparam, param[4];
+    uint16_t column[2], page[2];        /* first and last */
     QEMUTimer *frame;
     QemuConsole *console;
 } c5_dss = { .dispc = { [0x00 / 4] = 0x20, [0x70 / 4] = 0x00010002 } };   /* OMAP2420 values, assumed */
@@ -1573,22 +1577,32 @@ static void c5_dss_draw(void)
     unsigned gw = (d[0x8c / 4] & 0x7ff) + 1, gh = ((d[0x8c / 4] >> 16) & 0x7ff) + 1;
     unsigned gx = d[0x88 / 4] & 0x7ff, gy = (d[0x88 / 4] >> 16) & 0x7ff;
     hwaddr at = d[0x80 / 4];
-    if (width < 16 || height < 16) {
+    DisplaySurface *surface = qemu_console_surface(c5_dss.console);
+    /* the panel turns the picture itself (command 0x36): a picture that needs more than 240 columns lies on its side */
+    unsigned sw = surface_width(surface), sh = surface_height(surface), px = c5_dss.column[0], py = c5_dss.page[0];
+    if (px + width > 320 || py + height > 320) {
         return;
     }
-    DisplaySurface *surface = qemu_console_surface(c5_dss.console);
-    if (surface_width(surface) != width || surface_height(surface) != height) {
-        qemu_console_resize(c5_dss.console, width, height);
+    if ((sw != 240 && sw != 320) || px + width > sw || py + height > sh) {
+        sw = px + width > 240 ? 320 : 240;
+        sh = 560 - sw;
+        if (py + height > sh) {
+            return;
+        }
+        qemu_console_resize(c5_dss.console, sw, sh);
         surface = qemu_console_surface(c5_dss.console);
+        memset(surface_data(surface), 0, surface_stride(surface) * sh);
     }
-    memset(surface_data(surface), 0, surface_stride(surface) * height);
+    for (unsigned y = 0; y < height; y++) {
+        memset((uint32_t *)((uint8_t *)surface_data(surface) + (py + y) * surface_stride(surface)) + px, 0, width * 4);
+    }
     if ((attr & 1) && (format == 6 || format == 8)) {
         for (unsigned y = 0; y < gh; y++) {
-            uint32_t *line = (uint32_t *)((uint8_t *)surface_data(surface) + (gy + y) * surface_stride(surface)) + gx;
+            uint32_t *line = gy + y >= height ? NULL : (uint32_t *)((uint8_t *)surface_data(surface) + (py + gy + y) * surface_stride(surface)) + px + gx;
             for (unsigned x = 0; x < gw; x++) {
                 uint8_t pixel[4] = { 0 };
                 cpu_physical_memory_read(at, pixel, bytes);
-                if (gx + x < width && gy + y < height) {
+                if (line && gx + x < width) {
                     uint32_t v = ldl_le_p(pixel);
                     line[x] = bytes == 4 ? v & 0xffffff
                               : rgb_to_pixel32((v >> 11) << 3, ((v >> 5) & 0x3f) << 2, (v & 0x1f) << 3);
@@ -1644,6 +1658,17 @@ static bool c5_dss_access(hwaddr addr, bool write, uint32_t *value)
         if (write) {
             c5_dss.rfbi[reg / 4] = *value;
             qemu_log_mask(LOG_UNIMP, "rfbi: +%02x <- %08x\n", reg, *value);
+            if (reg == 0x4c) {
+                c5_dss.command = *value;
+                c5_dss.nparam = 0;
+            } else if (reg == 0x50 && c5_dss.nparam < 4) {
+                c5_dss.param[c5_dss.nparam++] = *value;
+                if (c5_dss.nparam == 4 && (c5_dss.command == 0x2a || c5_dss.command == 0x2b)) {
+                    uint16_t *range = c5_dss.command == 0x2a ? c5_dss.column : c5_dss.page;
+                    range[0] = lduw_be_p(c5_dss.param);
+                    range[1] = lduw_be_p(c5_dss.param + 2);
+                }
+            }
         } else {
             *value = c5_dss.rfbi[reg / 4];
         }
@@ -2161,7 +2186,8 @@ static void c5_put32(uint8_t *at, uint32_t value)
 }
 
 /*
- * -M nokia-c5,security-test=pass (off by default). The cellular software's start-up self-test ST_SECURITY_TEST fails here,
+ * -M nokia-c5,security-test=pass (off by default; not needed since the phone gets the area PASUBTOC of its firmware, with which
+ * the test passes by itself on the C5-00). Without that area the cellular software's start-up self-test ST_SECURITY_TEST fails,
  * because the secure environment returns errors, and then the phone switches itself off. With the option the verdict of that one
  * test is ignored: in the copy of SOS-ISASW in the emulator's RAM, the branch taken when the server's answer is not "passed" is
  * replaced by a NOP (C5-00 071.005 at 0xc63e254c). The firmware files do not change, and the calls about identity, SIM lock,

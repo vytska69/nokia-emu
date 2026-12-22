@@ -51,5 +51,6 @@ PY
 fi
 # The flash contents. The phone writes to it: delete flash.img to start again as a new phone.
 [ -f "$OUT/flash.img" ] || python3 -I "$HERE/tools/make-flash.py" "$FW" "$OUT/flash.img"
-exec "$QEMU" -M nokia-c5 -kernel "$OUT/rom.bin" -initrd "$OUT/images.bin" -nographic -serial none -monitor none \
+# MACHINE=nokia-c5 starts without the option (docs/c5-00.md): the phone then resets at its device lock check.
+exec "$QEMU" -M "${MACHINE:-nokia-c5,startup-check=pass}" -kernel "$OUT/rom.bin" -initrd "$OUT/images.bin" -nographic -serial none -monitor none \
   -drive if=none,id=flash,format=raw,file="$OUT/flash.img" -d unimp,guest_errors -D "$OUT/qemu.log" "$@"
