@@ -25,6 +25,7 @@
 #include "hw/boards.h"
 #include "hw/qdev-core.h"
 #include "hw/sysbus.h"
+#include "hw/irq.h"
 #include "hw/loader.h"
 #include "qemu/log.h"
 #include "qemu/bitops.h"
@@ -77,53 +78,83 @@ static const struct {
 };
 
 /*
- * Down-counting timers (karap.dll 0x8009b4ec loads each with 0xffffffff and waits until its counter reads that back, so a
- * counter restarts from the load value and counts down). Two groups, blocks of 0x40:
- *   0x20400000 (linear 0xc6060000): load +0x10, counter +0x08, 2 blocks
- *   0x20033400 (linear 0xc6033400): load +0x14, counter +0x3c, 5 blocks
- * The tick rate is not known yet: 32768 Hz is assumed.
+ * Interrupt controller at 0x20400000 (linear 0xc6060000), read from karap.dll:
+ *   +0x08  IRQ vector: number of the pending enabled source, 0xffffffff when none (dispatcher 0x8009a2d8, table 0xc8001f50)
+ *   +0x0c  write n: enable source n (Interrupt::Enable, 0x8009b374)
+ *   +0x10  write n: disable source n; 0xffffffff disables all (0x8009b3c4, 0x8009b4ec)
+ *   +0x20/+0x24  source select / priority 0..7 (0x8009b400)
+ *   +0x48/+0x50  the same two for FIQ (nothing is routed to FIQ here)
+ * 421 sources (0..0x1a4). Sources are level-triggered: the peripheral clears its own request (Interrupt::Clear is empty).
+ * The five blocks at 0x20033400 (+0x14 disable all, +0x3c vector) are handled the same way: no source pending, so -1.
  */
-#define C5_TIMER_HZ     32768
-static const struct {
-    hwaddr base;
-    unsigned load, count, n;
-} c5_timer_groups[] = {
-    { 0x20400000, 0x10, 0x08, 2 },
-    { 0x20033400, 0x14, 0x3c, 5 },
-};
+#define C5_INTC_BASE    0x20400000
+#define C5_NIRQ         0x1a5
 static struct {
-    uint32_t load;
-    int64_t start;
-} c5_timer[2][8];
+    qemu_irq cpu_irq;
+    uint8_t enabled[C5_NIRQ];
+    uint8_t level[C5_NIRQ];
+} c5_intc;
 
-/* Which timer an address belongs to as load (kind 1) or counter (kind 2); 0 when none. */
-static int c5_timer_at(hwaddr addr, int *g, int *i)
+static int c5_intc_vector(void)
 {
-    for (*g = 0; *g < ARRAY_SIZE(c5_timer_groups); (*g)++) {
-        hwaddr off = addr - c5_timer_groups[*g].base;
-        if (addr < c5_timer_groups[*g].base || off >= c5_timer_groups[*g].n * 0x40) {
-            continue;
+    for (int n = 0; n < C5_NIRQ; n++) {
+        if (c5_intc.enabled[n] && c5_intc.level[n]) {
+            return n;
         }
-        *i = off / 0x40;
-        if ((off & 0x3f) == c5_timer_groups[*g].load) {
-            return 1;
-        }
-        if ((off & 0x3f) == c5_timer_groups[*g].count) {
-            return 2;
-        }
-        return 0;
     }
-    return 0;
+    return -1;
 }
 
-static uint32_t c5_timer_value(int g, int i)
+static void c5_intc_update(void)
 {
-    if (c5_timer[g][i].start < 0) {      /* first read after a load: start counting from here (no tick lost before it) */
-        c5_timer[g][i].start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        return c5_timer[g][i].load;
+    qemu_set_irq(c5_intc.cpu_irq, c5_intc_vector() >= 0);
+}
+
+static void c5_set_irq(int n, int level)
+{
+    c5_intc.level[n] = level;
+    c5_intc_update();
+}
+
+static void c5_intc_enable(uint32_t n, bool on)
+{
+    if (n == 0xffffffff) {
+        memset(c5_intc.enabled, on, sizeof(c5_intc.enabled));
+    } else if (n < C5_NIRQ) {
+        c5_intc.enabled[n] = on;
     }
-    int64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - c5_timer[g][i].start;
-    return c5_timer[g][i].load - (uint32_t)muldiv64(ns, C5_TIMER_HZ, NANOSECONDS_PER_SECOND);
+    c5_intc_update();
+}
+
+/*
+ * Kernel tick timer at 0x20040180 (karap.dll): the variant writes 0x1e00 to +0x24 at start (0x8009c2d4) and its IRQ 0x23
+ * handler (0x8009b778) waits for +0x44 to read 0 and writes 0x1e00 there again. A count of 0x1e00 = 7680 is one millisecond
+ * at 7.68 MHz (2 x the 3.84 Mchip/s WCDMA rate of a 38.4 MHz reference), which is assumed here: write N to either register,
+ * it counts down, raises IRQ 0x23 at 0 and reads 0 until it is written again.
+ */
+#define C5_TICK_IRQ     0x23
+#define C5_TICK_HZ      7680000
+static struct {
+    QEMUTimer *timer;
+    int64_t deadline;
+} c5_tick;
+
+static void c5_tick_expire(void *opaque)
+{
+    c5_set_irq(C5_TICK_IRQ, 1);
+}
+
+static void c5_tick_start(uint32_t count)
+{
+    c5_set_irq(C5_TICK_IRQ, 0);
+    c5_tick.deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + muldiv64(count, NANOSECONDS_PER_SECOND, C5_TICK_HZ);
+    timer_mod(c5_tick.timer, c5_tick.deadline);
+}
+
+static uint32_t c5_tick_remaining(void)
+{
+    int64_t left = c5_tick.deadline - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    return left <= 0 ? 0 : muldiv64(left, C5_TICK_HZ, NANOSECONDS_PER_SECOND);
 }
 
 /*
@@ -141,13 +172,27 @@ typedef struct {
 /* Status bits the firmware polls, found by tracing where it spins. */
 static uint32_t c5_status(hwaddr addr, uint32_t value)
 {
-    int g, i;
-    if (c5_timer_at(addr, &g, &i) == 2) {
-        return c5_timer_value(g, i);
+    if (addr == C5_INTC_BASE + 0x08) {
+        return c5_intc_vector();
+    }
+    if (addr == C5_INTC_BASE + 0x48 || (addr >= 0x20033400 && addr < 0x20033540 && (addr & 0x3f) == 0x3c)) {
+        return 0xffffffff;
+    }
+    if (addr == 0x200401a4 || addr == 0x200401c4) {
+        return c5_tick_remaining();
     }
     switch (addr) {
     case 0x2003264c:          /* PLL control (ecust.dll 0x800a1970): bit 4 = locked */
         return value | 0x10;
+    /*
+     * ARM clock source (karap.dll 0x8009af8c computes the CPU clock as 38.4 MHz x M / (N + 1) from the selected PLL and the
+     * power resource manager faults unless it is one of the performance levels): 0x20033090 bit 4 selects PLL path 2 and
+     * 0x20033130 bit 14 says that path runs from the PLL at 0x20032644 that ecust.dll programs, as the loader leaves them.
+     */
+    case 0x20033090:
+        return value | 0x10;
+    case 0x20033130:
+        return value | 0x4000;
     case 0x40000014:          /* XTI trace controller status (bootstrap 0x80001cd4, kernel): bit 1 = idle / ready */
         return value | 0x2;
     }
@@ -191,10 +236,12 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_xti(addr, value);
         return;
     }
-    int g, i;
-    if (c5_timer_at(addr, &g, &i) == 1) {
-        c5_timer[g][i].load = value;
-        c5_timer[g][i].start = -1;
+    if (addr == C5_INTC_BASE + 0x0c) {
+        c5_intc_enable(value, true);
+    } else if (addr == C5_INTC_BASE + 0x10) {
+        c5_intc_enable(value, false);
+    } else if (addr == 0x200401a4 || addr == 0x200401c4) {
+        c5_tick_start(value);
     }
     uint32_t *reg = &w->regs[offset >> 2];
     *reg = deposit32(*reg, (offset & 3) * 8, size * 8, value);
@@ -241,6 +288,8 @@ static void nokia_c5_init(MachineState *machine)
      */
     cpu->ctr = 0x1d192992;
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+    c5_intc.cpu_irq = qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ);
+    c5_tick.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_tick_expire, NULL);
     object_unref(OBJECT(cpu));
 
     memory_region_add_subregion(sysmem, C5_SDRAM_BASE, machine->ram);
@@ -316,7 +365,7 @@ static void nokia_c5_init(MachineState *machine)
     rom_add_blob_fixed("c5.stub", stub, sizeof(stub), C5_STUB_BASE);
 
     /* Records: {type, total length, data...}. The RAM bank lists all of SDRAM. */
-    static uint8_t rec[4 * 32];
+    static uint8_t rec[0x200];
     static const uint32_t words[] = {
         4, 16, 0, C5_SDRAM_BASE,       /* RAM bank: +8 size (filled below), +0xc base (bootstrap 0x80001ad8) */
         0x16, 16, 0, 0,
@@ -330,13 +379,40 @@ static void nokia_c5_init(MachineState *machine)
         0x05, 16, 0, 0,
         0x12, 12, 0,
         0x15, 12, 0,
-        2, 8,                          /* end */
     };
     for (size_t i = 0; i < ARRAY_SIZE(words); i++) {
         c5_put32(rec + 4 * i, words[i]);
     }
     c5_put32(rec + 8, machine->ram_size);
-    rom_add_blob_fixed("c5.records", rec, sizeof(words) * 1, C5_RECORDS);
+    size_t at = sizeof(words);
+
+    /*
+     * Record 0x1b: the CPU performance levels the power resource manager's EPerformance resource is built from
+     * (power_resources.dll 0x800ab26c; without it the manager's thread dies and dma.dll faults "DMAPSL 1726"). Level i has its
+     * clock in Hz at +0x18 + 36 i and two 16-bit values at +0x1c and +0x1e; a zero clock ends the list. The current clock
+     * (karap.dll 0x8009af8c, from the PLLs) must be one of them. The real table is made by the loader from the phone's PMM
+     * data; these levels are: the 192 MHz the PLL is programmed to here, the 449.83 MHz (38.4 MHz x 82 / 7) level the code
+     * names, and the C5's 600 MHz. The 16-bit values (voltages in mV, assumed) are placeholders.
+     */
+    static const struct { uint32_t hz; uint16_t a, b; } levels[] = {
+        { 192000000, 1000, 1000 },
+        { 449828571, 1100, 1100 },
+        { 600000000, 1200, 1200 },
+    };
+    uint8_t *r = rec + at;
+    size_t len = 0x18 + 36 * ARRAY_SIZE(levels) + 4;
+    c5_put32(r, 0x1b);
+    c5_put32(r + 4, len);
+    for (size_t i = 0; i < ARRAY_SIZE(levels); i++) {
+        c5_put32(r + 0x18 + 36 * i, levels[i].hz);
+        r[0x1c + 36 * i] = levels[i].a; r[0x1d + 36 * i] = levels[i].a >> 8;
+        r[0x1e + 36 * i] = levels[i].b; r[0x1f + 36 * i] = levels[i].b >> 8;
+    }
+    at += len;
+    c5_put32(rec + at, 2);             /* end */
+    c5_put32(rec + at + 4, 8);
+    at += 8;
+    rom_add_blob_fixed("c5.records", rec, at, C5_RECORDS);
 
     /*
      * The image table of contents (record 0xa; bootstrap 0x80002934 looks images up by name in it): 0x20-byte entries
