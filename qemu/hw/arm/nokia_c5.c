@@ -797,9 +797,31 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     uint32_t i2c = value;
     c5_i2c_access(addr & ~3, true, &i2c, slave);
     value = i2c;
+    if (addr == 0x200336a0) {
+        if (value & 0x40000) {
+            c5_set_irq(0x114, false);
+        }
+        if (value & 0x80000) {
+            c5_set_irq(0x115, false);
+        }
+    }
     if (addr >= C5_CLOCK_BASE && addr < C5_CLOCK_END && ((addr & 0xf) == 4 || (addr & 0xf) == 8)) {
         uint32_t *state = &w->regs[(offset & ~0xf) >> 2];
+        uint32_t before = *state;
         *state = (addr & 0xf) == 4 ? *state | value : *state & ~value;
+        if ((addr & ~0xf) == 0x20033150) {
+            /*
+             * Power domains: clearing bit 13 or 12 switches one on, and the power resource manager (0x800a9bb4) waits for the
+             * event that it is up: event 18 (IRQ 0x114) or 19 (IRQ 0x115). The handler (0x800a8908) clears it at 0x200336a0.
+             */
+            uint32_t on = before & ~*state;
+            if (on & 0x2000) {
+                c5_set_irq(0x114, true);
+            }
+            if (on & 0x1000) {
+                c5_set_irq(0x115, true);
+            }
+        }
         if ((addr & ~0xf) == 0x20033100) {
             c5_pll1_off = *state & 0x80;
         }
