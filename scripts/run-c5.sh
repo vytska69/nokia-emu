@@ -22,6 +22,15 @@ open(sys.argv[2], 'wb').write(area[at + 0x100:])
 print('rom.bin', len(area) - at - 0x100, 'bytes')
 PY
 fi
-[ -f "$OUT/isasw.bin" ] || cp "$(ls "$OUT"/core/SOS\*ISASW@*.bin | head -1)" "$OUT/isasw.bin"
+# The cellular (ISA) software: a 0x400-byte Nokia header (magic 0x809795a3) and a raw-deflate stream. The NAND loader keeps the
+# header and inflates the rest after it; the kernel enters it at +0x1000.
+if [ ! -f "$OUT/isasw.bin" ]; then
+  python3 -I - "$(ls "$OUT"/core/SOS\*ISASW@*.bin | head -1)" "$OUT/isasw.bin" <<'PY'
+import sys, zlib
+d = open(sys.argv[1], 'rb').read()
+assert d[:4] == bytes.fromhex('a3959780'), 'not a Nokia image header'
+open(sys.argv[2], 'wb').write(d[:0x400] + zlib.decompressobj(-15).decompress(d[0x400:]))
+PY
+fi
 exec "$QEMU" -M nokia-c5 -kernel "$OUT/rom.bin" -initrd "$OUT/isasw.bin" -nographic -serial none -monitor none \
   -d unimp,guest_errors -D "$OUT/qemu.log" "$@"

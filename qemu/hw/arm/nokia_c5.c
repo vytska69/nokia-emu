@@ -181,6 +181,13 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     if (addr == 0x200401a4 || addr == 0x200401c4) {
         return c5_tick_remaining();
     }
+    /*
+     * DMA controller channels at 0x20040780 + n * 0x400 (dma.dll, base pointer 0xc80045b8): writing 2 to +0x480 must read
+     * back 0x6e (0x800aeef8, assert DMAPSL 1744), the channel's ready state.
+     */
+    if (addr >= 0x20040c00 && addr < 0x20040c00 + 6 * 0x400 && ((addr - 0x20040c00) & 0x3ff) == 0 && value == 2) {
+        return 0x6e;
+    }
     switch (addr) {
     case 0x2003264c:          /* PLL control (ecust.dll 0x800a1970): bit 4 = locked */
         return value | 0x10;
