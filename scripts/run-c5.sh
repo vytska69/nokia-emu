@@ -40,6 +40,12 @@ for area, name, load in (('ISASW', b'SOS-ISASW', 0x10480000), ('DSP0', b'DSP0', 
         open(out + '/isasw.bin', 'wb').write(image)
     table += struct.pack('<5I12s', 0x200 + len(body), len(image), 0, 0, load, name)
     body += image + bytes(-len(image) % 0x10)
+# The signed secure applications and their keys, as they are in flash: the cellular software looks them up by name. Their load
+# addresses are assumed (free memory below the DSP image).
+for area, load in (('PASUBTOC', 0x103d0000), ('PAPUBKEYS', 0x103e8000)):
+    image = open(glob.glob(out + '/core/' + area + '@*.bin')[0], 'rb').read()
+    table += struct.pack('<5I12s', 0x200 + len(body), len(image), 0, 0, load, area.encode())
+    body += image + bytes(-len(image) % 0x10)
 open(out + '/images.bin', 'wb').write(table.ljust(0x200, b'\xff') + body)
 PY
 fi
