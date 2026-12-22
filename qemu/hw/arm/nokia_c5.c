@@ -184,7 +184,9 @@ static void c5_swi_set(uint32_t value)
  *   the other direction, its read index (31:16), both 0..31; then 16 cells of 16 bytes. Byte 0xb of a cell has the flags: 4 =
  *   Phonet message, with 2 = long, payload in SDRAM at the offset in +0xc; 8 = control, kind in byte 0xa (1 start-up, 2 give back
  *   up to 3 buffers: offsets at +0, +4 and +0xc, which of them in byte 8). Offsets count from the start of the SDRAM. A long
- *   message from the DSP has a word before it, a byte-reversed copy of its first 4 bytes (0xc63c8120).
+ *   message from the DSP has the number of its block in the first word of the cell, in place of the start of the message, and
+ *   a byte-reversed copy of it in the word before the message (0xc63c8120). The ARM gives blocks back by that number and stops
+ *   the phone if two of three are the same (0xc63c8604). Here it is the block's offset.
  *   Start-up: the DSP sets 5, the ARM answers with 4, the DSP sets 5 again, the ARM clears the mailboxes and sends kind 1.
  *
  * A Phonet device is registered by its first message (pn_reg_host.c 0xc63cb3c0), and the start-up of the cellular software waits
@@ -225,7 +227,8 @@ static bool c5_dsp_message(uint8_t *msg, size_t len)
     } else {
         uint32_t at = C5_MDI + 0x20000 + 64 * (slot++ % 64);
         g_assert(len <= 60);
-        address_space_stl_le(&address_space_memory, at, ldl_be_p(msg), MEMTXATTRS_UNSPECIFIED, NULL);
+        stl_le_p(cell, at - C5_SDRAM_BASE);
+        address_space_stl_be(&address_space_memory, at, at - C5_SDRAM_BASE, MEMTXATTRS_UNSPECIFIED, NULL);
         cpu_physical_memory_write(at + 4, msg, len);
         cell[0xb] = 0x16;
         stl_le_p(cell + 12, at - C5_SDRAM_BASE);
@@ -450,7 +453,7 @@ static void c5_pcm_init(MachineState *machine)
  * Audio requests of Symbian (resource 0xf3), as sent and as their answers are read by Aamm.dll (from 0x809b2578). Offsets are
  * from the start of the Phonet header: 7 sender object, 8 transaction, 9 message; the numbers are big endian.
  *
- *   0x30 where the PCM buffers are     0x31: addresses of 4 buffers at 0xc, their sizes at 0x1c (aamdaif.dll maps them and
+ *   0x30 where the PCM buffers are     0x31: offsets of 4 buffers in the SDRAM at 0xc, their sizes at 0x1c (aamdaif.dll maps them and
  *                                      divides the sizes by 1920, 960, 320 or 640 bytes: 5 ms at 48 kHz stereo, 20 ms for voice)
  *   0x32 connect  a stream, c, e channels, 10, 12 rate, 14        0x33: a, c, e rate
  *   0x34 start    a stream, c (32 bits), 10, 12 channels, 14 rate 0x35: a, c (32 bits)
@@ -469,7 +472,7 @@ static void c5_dsp_audio(const uint8_t *req, size_t len)
     switch (req[9]) {
     case 0x30:
         for (int i = 0; i < 4; i++) {
-            stl_be_p(m + 0xc + 4 * i, C5_MDI + c5_pcm_buf[i].at);
+            stl_be_p(m + 0xc + 4 * i, C5_MDI - C5_SDRAM_BASE + c5_pcm_buf[i].at);
             stl_be_p(m + 0x1c + 4 * i, c5_pcm_buf[i].size);
         }
         n = 0x2c;
@@ -2192,6 +2195,42 @@ static void c5_ignore_security_verdict(uint8_t *image, size_t length)
     stw_le_p(at + 10, 0x46c0);
 }
 
+/*
+ * -M nokia-c5,startup-check=pass (off by default). sysstart runs start-up plug-ins and stops the phone if one of them fails. The
+ * device lock check (strtdevlockplg.dll) fails here, because the phone's lock data cannot be read. With the option sysstart is
+ * told that its plug-ins succeeded: in the copy of the ROM in the emulator's RAM, CStrtExtensionPluginContainer (C5-00 071.005 at
+ * 0x8075cd9e) passes on 0 instead of the plug-in's result. The lock query itself goes on returning its error.
+ */
+static bool c5_startup_check_pass;
+
+static char *c5_get_startup_check(Object *obj, Error **errp)
+{
+    return g_strdup(c5_startup_check_pass ? "pass" : "real");
+}
+
+static void c5_set_startup_check(Object *obj, const char *value, Error **errp)
+{
+    if (strcmp(value, "pass") && strcmp(value, "real")) {
+        error_setg(errp, "startup-check is \"real\" or \"pass\"");
+        return;
+    }
+    c5_startup_check_pass = !strcmp(value, "pass");
+}
+
+static void c5_ignore_startup_check(void)
+{
+    /* ldr r0,[r4,#0x34]; ldr r1,[r0]; ldr r1,[r1,#0x10]; blx r1; ldr r1,[r4,#4]; movs r0,r4 */
+    static const uint8_t code[12] = { 0x60, 0x6b, 0x01, 0x68, 0x09, 0x69, 0x88, 0x47, 0x61, 0x68, 0x20, 0x00 };
+    size_t length = 16 * MiB;                              /* the unpaged part */
+    uint8_t *rom = rom_ptr(C5_ROM_PHYS, length);
+    uint8_t *at = rom ? memmem(rom, length, code, sizeof(code)) : NULL;
+    if (!at || memmem(at + 1, rom + length - at - 1, code, sizeof(code))) {
+        error_report("nokia-c5: startup-check=pass: the plug-in container was not found in this ROM");
+        exit(1);
+    }
+    stw_le_p(at + 8, 0x2100);                              /* movs r1,#0 */
+}
+
 static void nokia_c5_init(MachineState *machine)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -2304,6 +2343,10 @@ static void nokia_c5_init(MachineState *machine)
     if (load_image_targphys(machine->kernel_filename, C5_ROM_PHYS, C5_ROM_SIZE) < 0) {
         error_report("nokia-c5: cannot load the ROM %s", machine->kernel_filename);
         exit(1);
+    }
+
+    if (c5_startup_check_pass) {
+        c5_ignore_startup_check();
     }
 
     c5_keypad_init(machine->kernel_filename);
@@ -2461,6 +2504,9 @@ static void nokia_c5_machine_init(MachineClass *mc)
     mc->default_ram_id = "c5.sdram";
     mc->ignore_memory_transaction_failures = false;
     machine_add_audiodev_property(mc);
+    object_class_property_add_str(OBJECT_CLASS(mc), "startup-check", c5_get_startup_check, c5_set_startup_check);
+    object_class_property_set_description(OBJECT_CLASS(mc), "startup-check",
+        "pass: go on when a start-up plug-in (the device lock check) fails; real (default): stop as the phone does");
     object_class_property_add_str(OBJECT_CLASS(mc), "security-test", c5_get_security_test, c5_set_security_test);
     object_class_property_set_description(OBJECT_CLASS(mc), "security-test",
         "real (default), or pass: ignore the failed security self-test of the cellular software");
