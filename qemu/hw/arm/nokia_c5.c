@@ -26,7 +26,10 @@
 #include "hw/qdev-core.h"
 #include "hw/sysbus.h"
 #include "hw/loader.h"
-#include "hw/misc/unimp.h"
+#include "qemu/log.h"
+#include "qemu/bitops.h"
+#include "qemu/timer.h"
+#include "qemu/host-utils.h"
 #include "exec/address-spaces.h"
 #include "cpu.h"
 
@@ -44,8 +47,12 @@
 #define C5_L2CC_BASE    0x20500000
 /* 8 ways of 32 KiB = 256 KiB: an assumption (the RAPU's L2 size is not documented); the kernel only needs a valid geometry. */
 #define C5_L2_AUX       ((8 << 13) | (2 << 17))
-#define C5_RECORDS      (C5_SRAM_BASE + 0x8100)
-#define C5_TOC          (C5_SRAM_BASE + 0x8200)   /* record 0xa: the loader's image table of contents */
+/*
+ * The loader's record list and image table of contents live in SDRAM below the ROM: the bootstrap (0x80002594) reserves the
+ * pages holding them, and the kernel's RAM allocator faults "RAM-ALLOC -6" when a reserved page is not in a RAM bank.
+ */
+#define C5_RECORDS      (C5_SDRAM_BASE + 0x8100)
+#define C5_TOC          (C5_SDRAM_BASE + 0x9000)   /* record 0xa: the loader's image table of contents */
 
 typedef struct {
     MemoryRegion sram;
@@ -66,6 +73,153 @@ static const struct {
     { "rapu.40000000",  0x40000000, 2 * MiB },    /* 0x40000000, 0x40100000 */
     { "rapu.bootrom",   0xfffd0000, 192 * KiB },
 };
+
+/*
+ * Down-counting timers (karap.dll 0x8009b4ec loads each with 0xffffffff and waits until its counter reads that back, so a
+ * counter restarts from the load value and counts down). Two groups, blocks of 0x40:
+ *   0x20400000 (linear 0xc6060000): load +0x10, counter +0x08, 2 blocks
+ *   0x20033400 (linear 0xc6033400): load +0x14, counter +0x3c, 5 blocks
+ * The tick rate is not known yet: 32768 Hz is assumed.
+ */
+#define C5_TIMER_HZ     32768
+static const struct {
+    hwaddr base;
+    unsigned load, count, n;
+} c5_timer_groups[] = {
+    { 0x20400000, 0x10, 0x08, 2 },
+    { 0x20033400, 0x14, 0x3c, 5 },
+};
+static struct {
+    uint32_t load;
+    int64_t start;
+} c5_timer[2][8];
+
+/* Which timer an address belongs to as load (kind 1) or counter (kind 2); 0 when none. */
+static int c5_timer_at(hwaddr addr, int *g, int *i)
+{
+    for (*g = 0; *g < ARRAY_SIZE(c5_timer_groups); (*g)++) {
+        hwaddr off = addr - c5_timer_groups[*g].base;
+        if (addr < c5_timer_groups[*g].base || off >= c5_timer_groups[*g].n * 0x40) {
+            continue;
+        }
+        *i = off / 0x40;
+        if ((off & 0x3f) == c5_timer_groups[*g].load) {
+            return 1;
+        }
+        if ((off & 0x3f) == c5_timer_groups[*g].count) {
+            return 2;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static uint32_t c5_timer_value(int g, int i)
+{
+    if (c5_timer[g][i].start < 0) {      /* first read after a load: start counting from here (no tick lost before it) */
+        c5_timer[g][i].start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        return c5_timer[g][i].load;
+    }
+    int64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - c5_timer[g][i].start;
+    return c5_timer[g][i].load - (uint32_t)muldiv64(ns, C5_TIMER_HZ, NANOSECONDS_PER_SECOND);
+}
+
+/*
+ * A RAPU register window: every register keeps what was last written (configuration registers read back), each access is
+ * logged under -d unimp the first time it is seen, and the status bits the firmware waits for are forced (c5_status).
+ */
+typedef struct {
+    MemoryRegion mr;
+    const char *name;
+    hwaddr base;
+    uint32_t *regs;
+    uint8_t *seen;
+} C5Window;
+
+/* Status bits the firmware polls, found by tracing where it spins. */
+static uint32_t c5_status(hwaddr addr, uint32_t value)
+{
+    int g, i;
+    if (c5_timer_at(addr, &g, &i) == 2) {
+        return c5_timer_value(g, i);
+    }
+    switch (addr) {
+    case 0x2003264c:          /* PLL control (ecust.dll 0x800a1970): bit 4 = locked */
+        return value | 0x10;
+    case 0x40000014:          /* XTI trace controller status (bootstrap 0x80001cd4, kernel): bit 1 = idle / ready */
+        return value | 0x2;
+    }
+    return value;
+}
+
+/* XTI trace port (Nokia's debug trace): the kernel writes its console bytes here, framed by 0xc0 headers. */
+static void c5_xti(hwaddr addr, uint8_t byte)
+{
+    if (byte == 0xc0 || byte == 0xe0 || byte == 0xe2) {   /* frame start / end markers (ecust.dll 0x800a14a8) */
+        return;
+    }
+    if (byte == 0) {
+        byte = '\n';
+    }
+    if (byte == '\n' || byte == '\t' || (byte >= 0x20 && byte < 0x7f)) {
+        fputc(byte, stderr);
+        if (byte == '\n') {
+            fflush(stderr);
+        }
+    }
+}
+
+static uint64_t c5_window_read(void *opaque, hwaddr offset, unsigned size)
+{
+    C5Window *w = opaque;
+    hwaddr addr = w->base + offset;
+    uint32_t word = c5_status(addr & ~3, w->regs[offset >> 2]);
+    if (!w->seen[offset >> 2]) {
+        w->seen[offset >> 2] = 1;
+        qemu_log_mask(LOG_UNIMP, "%s: read  0x%08" HWADDR_PRIx " -> 0x%08x\n", w->name, addr, word);
+    }
+    return extract32(word, (offset & 3) * 8, size * 8);
+}
+
+static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    C5Window *w = opaque;
+    hwaddr addr = w->base + offset;
+    if (addr == 0x401e0000 || addr == 0x401e2000) {
+        c5_xti(addr, value);
+        return;
+    }
+    int g, i;
+    if (c5_timer_at(addr, &g, &i) == 1) {
+        c5_timer[g][i].load = value;
+        c5_timer[g][i].start = -1;
+    }
+    uint32_t *reg = &w->regs[offset >> 2];
+    *reg = deposit32(*reg, (offset & 3) * 8, size * 8, value);
+    if (!(w->seen[offset >> 2] & 2)) {
+        w->seen[offset >> 2] |= 2;
+        qemu_log_mask(LOG_UNIMP, "%s: write 0x%08" HWADDR_PRIx " <- 0x%08" PRIx64 "\n", w->name, addr, value);
+    }
+}
+
+static const MemoryRegionOps c5_window_ops = {
+    .read = c5_window_read,
+    .write = c5_window_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static void c5_window_init(const char *name, hwaddr base, uint64_t size)
+{
+    C5Window *w = g_new0(C5Window, 1);
+    w->name = name;
+    w->base = base;
+    w->regs = g_new0(uint32_t, size / 4);
+    w->seen = g_new0(uint8_t, size / 4);
+    memory_region_init_io(&w->mr, NULL, &c5_window_ops, w, name, size);
+    memory_region_add_subregion(get_system_memory(), base, &w->mr);
+}
 
 static void c5_put32(uint8_t *at, uint32_t value)
 {
@@ -96,7 +250,7 @@ static void nokia_c5_init(MachineState *machine)
     memory_region_add_subregion(sysmem, C5_STUB_BASE, &c5.stub);
 
     for (size_t i = 0; i < ARRAY_SIZE(c5_windows); i++) {
-        create_unimplemented_device(c5_windows[i].name, c5_windows[i].base, c5_windows[i].size);
+        c5_window_init(c5_windows[i].name, c5_windows[i].base, c5_windows[i].size);
     }
 
     /*
@@ -175,7 +329,11 @@ static void nokia_c5_machine_init(MachineClass *mc)
     mc->desc = "Nokia C5-00 (RM-645, RAPU RapuYama, ARM1136)";
     mc->init = nokia_c5_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm1136");
-    mc->default_ram_size = 128 * MiB;
+    /*
+     * The phone has 128 MiB, but there the core ROM is not a RAM copy; here the 47..51 MiB image sits in RAM, and with
+     * 128 MiB the kernel faults "RAM-ALLOC -6". 256 MiB leaves the system the memory it expects.
+     */
+    mc->default_ram_size = 256 * MiB;
     mc->default_ram_id = "c5.sdram";
     mc->ignore_memory_transaction_failures = false;
 }
