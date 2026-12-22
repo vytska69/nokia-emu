@@ -281,6 +281,9 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     if (addr == 0x20024034 || addr == 0x2002434c || addr == C5_SHAM_BASE + 0x64) {
         return 1;                      /* DES, AES, SHA reset done */
     }
+    if (addr == 0x2002045c || addr == 0x2002065c || addr == 0x20020a5c) {
+        return 1;                      /* SPI 1..3: ready after the reset made by writing 0 here (spi1.dll 0x80157800) */
+    }
     if (addr == 0x20032868) {
         return 1;                      /* OMAP2 MMC controller (memory card), SYSS: reset done (epbusmv.dll 0x8013a490) */
     }
