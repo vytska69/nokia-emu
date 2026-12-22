@@ -48,6 +48,9 @@
 #define C5_STUB_BASE    0x00000000
 #define C5_L2CC_BASE    0x20500000
 #define C5_BOOTROM_BASE 0xfffd0000
+#define C5_ISA_AREA     (0x280000)     /* the cellular software's memory at the top of SDRAM (bootstrap 0x80002040) */
+#define C5_RAMDRIVE_SIZE (2 * MiB)     /* assumed */
+#define C5_RAMDRIVE     0x18000000     /* assumed: free SDRAM, clear of the ROM, ISA image and the top areas */
 #define C5_BOOTROM_LINEAR 0xc6070000   /* where the kernel maps it (ISA software calls 0xc6071209 = 0xfffd1209) */
 #define C5_MONITOR      0x1300         /* monitor vectors, offset in the boot ROM */
 /* 8 ways of 32 KiB = 256 KiB: an assumption (the RAPU's L2 size is not documented); the kernel only needs a valid geometry. */
@@ -278,6 +281,19 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_xti(addr, value);
         return;
     }
+    /*
+     * The cellular software's trace (0x4015f000 and 0x401ef000 channels): a header word at +0, then format strings and
+     * arguments as words. Printed as text, one message per header, after "[isa]".
+     */
+    if ((addr & ~0xfff) == 0x4015f000 || (addr & ~0xfff) == 0x401ef000) {
+        if ((addr & 0xfff) == 0) {
+            fputs("\n[isa]", stderr);
+        }
+        for (int i = 0; i < size; i++) {
+            uint8_t c = value >> (8 * i);
+            fputc(c >= 0x20 && c < 0x7f ? c : ' ', stderr);
+        }
+    }
     if (addr == C5_INTC_BASE + 0x0c) {
         c5_intc_enable(value, true);
     } else if (addr == C5_INTC_BASE + 0x10) {
@@ -453,6 +469,18 @@ static void nokia_c5_init(MachineState *machine)
     }
     c5_put32(rec + 8, machine->ram_size);
     size_t at = sizeof(words);
+
+    /*
+     * Record 0x1a: the cellular software's RAM drive (sbif_ramdrive.c; 0xc6345bdc asserts "rampage_config != 0" without
+     * it): +8 size in bytes, of which it uses half as 512-byte sectors, +0xc base. The bootstrap (0x80002000) keeps it out of
+     * the kernel's pages and faults unless it ends below the cellular area, the top 2.5 MiB of SDRAM. The phone's size and
+     * place are not known; C5_RAMDRIVE_SIZE right below the cellular area is used here.
+     */
+    c5_put32(rec + at, 0x1a);
+    c5_put32(rec + at + 4, 16);
+    c5_put32(rec + at + 8, C5_RAMDRIVE_SIZE);
+    c5_put32(rec + at + 12, C5_RAMDRIVE);
+    at += 16;
 
     /*
      * Record 0x1b: the CPU performance levels the power resource manager's EPerformance resource is built from
