@@ -247,6 +247,77 @@ static void c5_xti(hwaddr addr, uint8_t byte)
 }
 
 /*
+ * The three I2C controllers are TI's OMAP3 HS-I2C block (OMAP34xx TRM chapter 18; Linux i2c-omap.c), found from the register
+ * use in i2c0.dll and in the cellular software (hal_i2c_hsi2c.c 0xc63e799c, interrupts in 0xc63e9022):
+ *   +0x04 IE, +0x08 STAT (write 1 to clear), +0x10 SYSS (bit 0 reset done), +0x18 CNT, +0x1c DATA, +0x20 SYSC (bit 1 reset),
+ *   +0x24 CON (bit 0 start, 1 stop, 9 transmit, 10 master, 15 enable), +0x2c slave address, +0x40 BUFSTAT.
+ * No slave is modelled yet: every start is answered with "no acknowledge", as on an empty bus.
+ */
+#define C5_I2C_STAT_NACK  (1 << 1)
+#define C5_I2C_STAT_ARDY  (1 << 2)
+#define C5_I2C_STAT_BF    (1 << 8)
+static struct {
+    hwaddr base;
+    int irq;
+    uint32_t ie, stat;
+} c5_i2c[] = {
+    { 0x20032200, 0x96 },   /* i2c0.dll 0x800b32f0 */
+    { 0x20032300, 0x99 },
+    { 0x20032500, 0xd3 },
+};
+
+/* Returns true when the register is handled here; the others keep their value in the window. */
+static bool c5_i2c_access(hwaddr addr, bool write, uint32_t *value, uint32_t slave)
+{
+    for (int i = 0; i < ARRAY_SIZE(c5_i2c); i++) {
+        if (addr < c5_i2c[i].base || addr >= c5_i2c[i].base + 0x80) {
+            continue;
+        }
+        switch (addr - c5_i2c[i].base) {
+        case 0x04:
+            if (write) {
+                c5_i2c[i].ie = *value;
+            }
+            *value = c5_i2c[i].ie;
+            break;
+        case 0x08:
+            if (write) {
+                c5_i2c[i].stat &= ~*value;
+            }
+            *value = c5_i2c[i].stat;
+            break;
+        case 0x10:
+            *value = 1;
+            break;
+        case 0x20:
+            if (write && (*value & 2)) {
+                c5_i2c[i].ie = c5_i2c[i].stat = 0;
+            }
+            return false;
+        case 0x24:
+            if (write && (*value & 0x8001) == 0x8001) {
+                qemu_log_mask(LOG_UNIMP, "i2c%d: start %s slave 0x%02x: no such device\n", i,
+                              *value & (1 << 9) ? "write" : "read ", slave);
+                c5_i2c[i].stat |= C5_I2C_STAT_NACK | C5_I2C_STAT_ARDY;
+                *value &= ~3;
+            } else if (write && (*value & 0x8002) == 0x8002) {
+                c5_i2c[i].stat |= C5_I2C_STAT_BF;
+                *value &= ~2;
+            } else {
+                return false;
+            }
+            c5_set_irq(c5_i2c[i].irq, (c5_i2c[i].stat & c5_i2c[i].ie) != 0);
+            return false;
+        default:
+            return false;
+        }
+        c5_set_irq(c5_i2c[i].irq, (c5_i2c[i].stat & c5_i2c[i].ie) != 0);
+        return true;
+    }
+    return false;
+}
+
+/*
  * CBUS controller at 0x20030700, Nokia's serial bus to the power ASIC (cellular software hw_csm.c 0xc63ea932 / 0xc63ea998):
  *   +0x04 enable, +0x08 busy, +0x18 read command and +0x1c write command (device << 6 | 0x20 on reads | register), +0x20 data,
  *   +0x2c bit count. 8 devices of 32 registers of 16 bits; transfers finish at once here.
@@ -288,6 +359,7 @@ static uint64_t c5_window_read(void *opaque, hwaddr offset, unsigned size)
         return got;
     }
     uint32_t word = c5_status(addr & ~3, w->regs[offset >> 2]);
+    c5_i2c_access(addr & ~3, false, &word, 0);
     if (!w->seen[offset >> 2]) {
         w->seen[offset >> 2] = 1;
         qemu_log_mask(LOG_UNIMP, "%s: read  0x%08" HWADDR_PRIx " -> 0x%08x\n", w->name, addr, word);
@@ -330,6 +402,10 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     } else if (addr == C5_CBUS_BASE + 0x1c) {
         c5_cbus_command(value, true, w->regs[(C5_CBUS_BASE + 0x20 - w->base) >> 2]);
     }
+    uint32_t slave = w->regs[((offset & ~0x7f) + 0x2c) >> 2];
+    uint32_t i2c = value;
+    c5_i2c_access(addr & ~3, true, &i2c, slave);
+    value = i2c;
     uint32_t *reg = &w->regs[offset >> 2];
     *reg = deposit32(*reg, (offset & 3) * 8, size * 8, value);
     if (!(w->seen[offset >> 2] & 2)) {
