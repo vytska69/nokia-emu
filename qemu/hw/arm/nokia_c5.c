@@ -36,6 +36,7 @@
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "cpu.h"
+#include "exec/exec-all.h"
 #include "target/arm/cpregs.h"
 
 #define C5_SDRAM_BASE   0x10000000   /* the bootstrap's pre-MMU debug check reads 0x10001f00 */
@@ -1061,6 +1062,37 @@ static void c5_window_init(const char *name, hwaddr base, uint64_t size)
     memory_region_add_subregion(get_system_memory(), base, &w->mr);
 }
 
+/* Addresses below the external memory with nothing modelled: reads give 0 and every access is logged with its code address. */
+static void c5_hole_log(const char *what, hwaddr addr, uint64_t value)
+{
+    uint32_t pc = 0, lr = 0;
+    if (current_cpu) {
+        cpu_restore_state(current_cpu, current_cpu->mem_io_pc);
+        pc = ARM_CPU(current_cpu)->env.regs[15];
+        lr = ARM_CPU(current_cpu)->env.regs[14];
+    }
+    qemu_log_mask(LOG_UNIMP, "hole: %s 0x%08" HWADDR_PRIx " %08" PRIx64 " pc %08x lr %08x\n", what, addr, value, pc, lr);
+}
+
+static uint64_t c5_hole_read(void *opaque, hwaddr addr, unsigned size)
+{
+    c5_hole_log("read ", addr, 0);
+    return 0;
+}
+
+static void c5_hole_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    c5_hole_log("write", addr, value);
+}
+
+static const MemoryRegionOps c5_hole_ops = {
+    .read = c5_hole_read,
+    .write = c5_hole_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 static void c5_put32(uint8_t *at, uint32_t value)
 {
     at[0] = value; at[1] = value >> 8; at[2] = value >> 16; at[3] = value >> 24;
@@ -1092,6 +1124,9 @@ static void nokia_c5_init(MachineState *machine)
     for (int n = 0; n < C5_NTIMER; n++) {
         c5_timer[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_timer_expire, (void *)(intptr_t)n);
     }
+    static MemoryRegion hole;
+    memory_region_init_io(&hole, NULL, &c5_hole_ops, NULL, "c5.hole", C5_SDRAM_BASE);
+    memory_region_add_subregion_overlap(sysmem, 0, &hole, -1);
     static MemoryRegion vrfb;
     memory_region_init_io(&vrfb, NULL, &c5_vrfb_ops, NULL, "c5.vrfb", 256 * MiB);
     memory_region_add_subregion(sysmem, C5_VRFB_BASE, &vrfb);
