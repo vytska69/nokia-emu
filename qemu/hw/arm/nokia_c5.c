@@ -174,15 +174,16 @@ static void c5_swi_set(uint32_t value)
 /*
  * The DSP. It is a TI C55x that runs its own program (flash area SOS*DSP0), which is not emulated. This stands in for its end of
  * the mailbox to the cellular software (MDI: hal_mdi.c 0xc63c82b8, hw_mdi_rap.c 0xc63c9020 / 0xc63c9080), so that the software
- * finds a DSP that is present and takes its messages, and does nothing else: every request to it is logged and left without
- * an answer.
+ * finds a DSP that is present and takes its messages. Symbian's requests to the audio part are answered (c5_dsp_audio); every
+ * other request is only logged.
  *
  *   Doorbells: the ARM sets 0 (message sent), 2 (message taken) and 4 (start-up); the DSP sets 1 (message sent), 3 (message
  *   taken, only needed by a full mailbox) and 5 (start-up). The receiver clears the bit.
  *   Mailboxes in internal SRAM: +0x3ce0 to the DSP, +0x3df0 from it. The first word has the sender's write index (15:0) and, for
  *   the other direction, its read index (31:16), both 0..31; then 16 cells of 16 bytes. Byte 0xb of a cell has the flags: 4 =
  *   Phonet message, with 2 = long, payload in SDRAM at the offset in +0xc; 8 = control, kind in byte 0xa (1 start-up, 2 give back
- *   up to 3 buffers: offsets at +0, +4 and +0xc, which of them in byte 8).
+ *   up to 3 buffers: offsets at +0, +4 and +0xc, which of them in byte 8). Offsets count from the start of the SDRAM. A long
+ *   message from the DSP has a word before it, a byte-reversed copy of its first 4 bytes (0xc63c8120).
  *   Start-up: the DSP sets 5, the ARM answers with 4, the DSP sets 5 again, the ARM clears the mailboxes and sends kind 1.
  *
  * A Phonet device is registered by its first message (pn_reg_host.c 0xc63cb3c0), and the start-up of the cellular software waits
@@ -211,6 +212,96 @@ static bool c5_dsp_send(const uint8_t *cell)
     return true;
 }
 
+static void c5_dsp_message(uint8_t *msg, size_t len)
+{
+    static unsigned slot;
+    uint8_t cell[16] = { 0 };
+    stw_be_p(msg + 4, len - 6);
+    memcpy(cell, msg, MIN(len, 10));
+    if (len <= 14) {
+        memcpy(cell + 12, msg + 10, len > 10 ? len - 10 : 0);
+        cell[0xb] = 4;
+    } else {
+        uint32_t at = C5_MDI + 0x20000 + 64 * (slot++ % 64);
+        g_assert(len <= 60);
+        address_space_stl_le(&address_space_memory, at, ldl_be_p(msg), MEMTXATTRS_UNSPECIFIED, NULL);
+        cpu_physical_memory_write(at + 4, msg, len);
+        cell[0xb] = 0x16;
+        stl_le_p(cell + 12, at - C5_SDRAM_BASE);
+    }
+    if (!c5_dsp_send(cell)) {
+        qemu_log_mask(LOG_UNIMP, "dsp: no room for message %02x %02x\n", msg[3], msg[9]);
+    }
+}
+
+/*
+ * Audio requests of Symbian (resource 0xf3), as sent and as their answers are read by Aamm.dll (from 0x809b2578). Offsets are
+ * from the start of the Phonet header: 7 sender object, 8 transaction, 9 message; the numbers are big endian.
+ *
+ *   0x30 where the PCM buffers are     0x31: addresses of 4 buffers at 0xc, their sizes at 0x1c (aamdaif.dll maps them and
+ *                                      divides the sizes by 1920, 960, 320 or 640 bytes: 10 ms at 48 kHz stereo and so on)
+ *   0x32 connect  a stream, c, e channels, 10, 12 rate, 14        0x33: a, c, e rate
+ *   0x34 start    a stream, c (32 bits), 10, 12 channels, 14 rate 0x35: a, c (32 bits)
+ *   0x36 stop     a stream, c (32 bits), 10                       0x37: a, c (32 bits), 10 channels, 12 rate
+ *   0x3b, 0x3d    a stream, c                                     0x3c, 0x3e: a, c
+ *   0x3f, 0x41                                                    0x40, 0x42: a
+ *   0x51 sound processing                                         0x52: a number of blocks that failed
+ *
+ * The names of the messages are guesses. The addresses are the DSP's own choice; the sizes of the real DSP are not known (here
+ * 200 ms for the first two buffers, 200 ms at 16 kHz for the others). Nothing is played yet.
+ */
+static void c5_dsp_audio(const uint8_t *req, size_t len)
+{
+    static const struct { uint32_t at, size; } pcm[4] = {
+        { 0x0, 38400 }, { 0xa000, 19200 }, { 0xf000, 6400 }, { 0x11000, 6400 },
+    };
+    static uint8_t channels[2], rate[2] = { 0, 2 };
+    uint8_t m[0x2c] = { 0x12, 0x6c, 0x7c, 0xf3, 0, 0, req[7], 0, req[8], req[9] + 1 };
+    size_t n;
+    switch (req[9]) {
+    case 0x30:
+        for (int i = 0; i < 4; i++) {
+            stl_be_p(m + 0xc + 4 * i, C5_MDI + pcm[i].at);
+            stl_be_p(m + 0x1c + 4 * i, pcm[i].size);
+        }
+        n = 0x2c;
+        break;
+    case 0x32:
+        memcpy(m + 0xa, req + 0xa, 4);
+        memcpy(m + 0xe, req + 0x12, 2);
+        n = 0x10;
+        break;
+    case 0x34:
+        memcpy(channels, req + 0x12, 2);
+        memcpy(rate, req + 0x14, 2);
+        memcpy(m + 0xa, req + 0xa, 6);
+        n = 0x10;
+        break;
+    case 0x36:
+        memcpy(m + 0xa, req + 0xa, 6);
+        memcpy(m + 0x10, channels, 2);
+        memcpy(m + 0x12, rate, 2);
+        n = 0x14;
+        break;
+    case 0x3b:
+    case 0x3d:
+        memcpy(m + 0xa, req + 0xa, req[9] == 0x3b ? 4 : 2);
+        n = 0x10;
+        break;
+    case 0x3f:
+    case 0x41:
+        n = 0xc;
+        break;
+    case 0x51:
+        n = 0xc;
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "dsp: audio request %02x (%zu bytes) is not known\n", req[9], len);
+        return;
+    }
+    c5_dsp_message(m, n);
+}
+
 static void c5_dsp_step(void *opaque)
 {
     static const uint8_t hello[16] = {
@@ -232,7 +323,7 @@ static void c5_dsp_step(void *opaque)
         uint32_t in = address_space_ldl_le(&address_space_memory, C5_DSP_IN, MEMTXATTRS_UNSPECIFIED, NULL);
         uint32_t out = address_space_ldl_le(&address_space_memory, C5_DSP_OUT, MEMTXATTRS_UNSPECIFIED, NULL);
         uint32_t read = (out >> 16) & 0x1f;
-        uint8_t cell[16], reply[16] = { 0 };
+        uint8_t cell[16], reply[16] = { 0 }, msg[64] = { 0 };
         bool sent = true;
         if (read == (in & 0x1f)) {
             break;
@@ -243,6 +334,7 @@ static void c5_dsp_step(void *opaque)
                 sent = c5_dsp_send(hello);
             }
         } else if (cell[0xb] & 2) {
+            cpu_physical_memory_read(C5_SDRAM_BASE + ldl_le_p(cell + 0xc), msg, sizeof(msg));
             memcpy(reply, cell + 0xc, 4);                 /* the buffer goes back to the cellular software */
             reply[8] = 1;
             reply[0xa] = 2;
@@ -252,6 +344,13 @@ static void c5_dsp_step(void *opaque)
         if (!sent) {                                      /* the way back is full: go on when the ARM has made room */
             c5_swi_set(c5_swi | 1 << 0);
             return;
+        }
+        if (!(cell[0xb] & 8) && cell[2] == 0x6c && cell[3] == 0xf3) {
+            if (!(cell[0xb] & 2)) {
+                memcpy(msg, cell, 10);
+                memcpy(msg + 10, cell + 12, 4);
+            }
+            c5_dsp_audio(msg, lduw_be_p(cell + 4) + 6);
         }
         qemu_log_mask(LOG_UNIMP, "dsp: %08x %08x %08x %08x\n", ldl_be_p(cell), ldl_be_p(cell + 4), ldl_be_p(cell + 8),
                       ldl_be_p(cell + 12));
@@ -275,11 +374,18 @@ static struct {
     QEMUTimer *timer;
     int64_t zero;             /* when the count is 0, ns */
     bool started;
-} c5_timer[C5_NTIMER];
+} c5_timer[C5_NTIMER + 1];
+
+/*
+ * The cellular OS has a timer of its own for its time-outs (os_hw_timer_gpt.c, 0xc63baa7c): the same kind of down-counter, at
+ * 8192 Hz, count at +0x28, add at +0x48 (+0x68 not zero: the write is not done yet), interrupt 0xf6 (0xc63bacba). It is entry
+ * C5_NTIMER here. The other counters of the block are not modelled.
+ */
+#define C5_GPT          0x20033600
 
 static uint32_t c5_timer_hz(int n)
 {
-    return n == 1 ? 7680000 : 9600000;
+    return n == C5_NTIMER ? 8192 : n == 1 ? 7680000 : 9600000;
 }
 
 static int32_t c5_timer_count(int n)
@@ -294,7 +400,8 @@ static int32_t c5_timer_count(int n)
 
 static void c5_timer_expire(void *opaque)
 {
-    c5_set_irq(0x22 + (int)(intptr_t)opaque, 1);
+    int n = (intptr_t)opaque;
+    c5_set_irq(n == C5_NTIMER ? 0xf6 : 0x22 + n, 1);
 }
 
 static void c5_timer_write(int n, int32_t value, bool add)
@@ -303,7 +410,7 @@ static void c5_timer_write(int n, int32_t value, bool add)
     int64_t ns = (int64_t)value * NANOSECONDS_PER_SECOND / c5_timer_hz(n);
     c5_timer[n].zero = (add && c5_timer[n].started ? c5_timer[n].zero : now) + ns;
     c5_timer[n].started = true;
-    c5_set_irq(0x22 + n, c5_timer[n].zero <= now);
+    c5_set_irq(n == C5_NTIMER ? 0xf6 : 0x22 + n, c5_timer[n].zero <= now);
     if (c5_timer[n].zero > now) {
         timer_mod(c5_timer[n].timer, c5_timer[n].zero);
     } else {
@@ -350,6 +457,12 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     }
     if (addr == C5_INTC_BASE + 0x48 || (addr >= 0x20033400 && addr < 0x20033540 && (addr & 0x3f) == 0x3c)) {
         return 0xffffffff;
+    }
+    if (addr == C5_GPT + 0x28) {
+        return c5_timer_count(C5_NTIMER);
+    }
+    if (addr == C5_GPT + 0x48 || addr == C5_GPT + 0x68) {
+        return 0;
     }
     if (addr >= C5_TIMER_BASE + 0x20 && addr < C5_TIMER_BASE + 0x20 + 4 * C5_NTIMER) {
         return c5_timer_count((addr - C5_TIMER_BASE - 0x20) >> 2);
@@ -1444,6 +1557,8 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_swi_set(c5_swi | 1 << 5);                   /* the last step of starting the DSP (0xc63c8eca) */
     } else if (addr == 0x20040288) {
         c5_swi_set(c5_swi & ~value);
+    } else if (addr == C5_GPT + 0x28 || addr == C5_GPT + 0x48) {
+        c5_timer_write(C5_NTIMER, value, addr == C5_GPT + 0x48);
     } else if (addr >= C5_TIMER_BASE + 0x20 && addr < C5_TIMER_BASE + 0x20 + 4 * C5_NTIMER) {
         c5_timer_write((addr - C5_TIMER_BASE - 0x20) >> 2, value, false);
     } else if (addr >= C5_TIMER_BASE + 0x40 && addr < C5_TIMER_BASE + 0x40 + 4 * C5_NTIMER) {
@@ -1808,7 +1923,7 @@ static void nokia_c5_init(MachineState *machine)
     object_property_set_bool(OBJECT(cpu), "reset-hivecs", true, &error_fatal);
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
     c5_intc.cpu_irq = qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ);
-    for (int n = 0; n < C5_NTIMER; n++) {
+    for (int n = 0; n <= C5_NTIMER; n++) {
         c5_timer[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_timer_expire, (void *)(intptr_t)n);
     }
     c5_dsp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_dsp_step, NULL);

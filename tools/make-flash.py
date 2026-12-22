@@ -46,7 +46,9 @@ def format_translation(main, spare, partition):
     """An empty partition of the sector translation layer, as STL_Format (mednand.pdd 0x800b6fec) leaves it. The driver formats the
     user drive itself, but refuses to start when the phone's PMM partition (id 10) is not formatted."""
     ident, _, first, count = partition
-    config = struct.pack('<3I', 100, 11, 2)                # fill percentage, spare units, blocks in a unit (0xc80058d8)
+    # Fill percentage, spare units, blocks in a unit. The driver's table (0xc80058d8) has 11 spare units for this partition, but
+    # that leaves 0x7e0 sectors and the cellular software writes up to sector 0xfff of its PMM; 6 leaves 0x11b8.
+    config = struct.pack('<3I', 100, 6, 2)
     zeros = 96 - sum(bin(b).count('1') for b in config)
     head = bytearray(b'\xff' * 1024)
     head[0:12] = config
