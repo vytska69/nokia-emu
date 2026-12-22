@@ -1,5 +1,5 @@
 /*
- * Nokia C5-00 (RM-645): Nokia RAPU "RapuYama" (RAP3) SoC with an ARM1136JF-S core.
+ * Nokia C5-00 (RM-645): Nokia RAPU "RapuYama" (RAP3) SoC with an ARM11 core with the security extensions (ARM1176, it executes SMC).
  *
  * Copyright (c) 2026 nokia-emu contributors
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -48,6 +48,8 @@
 #define C5_STUB_BASE    0x00000000
 #define C5_L2CC_BASE    0x20500000
 #define C5_BOOTROM_BASE 0xfffd0000
+#define C5_BOOTROM_LINEAR 0xc6070000   /* where the kernel maps it (ISA software calls 0xc6071209 = 0xfffd1209) */
+#define C5_MONITOR      0x1300         /* monitor vectors, offset in the boot ROM */
 /* 8 ways of 32 KiB = 256 KiB: an assumption (the RAPU's L2 size is not documented); the kernel only needs a valid geometry. */
 #define C5_L2_AUX       ((8 << 13) | (2 << 17))
 /*
@@ -188,7 +190,22 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     if (addr >= 0x20040c00 && addr < 0x20040c00 + 6 * 0x400 && ((addr - 0x20040c00) & 0x3ff) == 0 && value == 2) {
         return 0x6e;
     }
+    /*
+     * Free-running counter at 0x2003334c that wraps at 0x494 (cellular software delay loop 0xc63d6cae). Its rate is not
+     * known; one count per microsecond is assumed.
+     */
+    if (addr == 0x2003334c) {
+        return (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000) % 0x494;
+    }
     switch (addr) {
+    /*
+     * ASIC version: write 0xa to 0x20030300, read the version (bootstrap 0x80001a44; major 19:16, minor 15:12, eco 11:8). The
+     * kernel (0x8010cff8) applies a workaround for 0x1004 and 0x2007 and the cellular software (0xc636aae8) has its own code
+     * for 0x1004, 0x2007, 0x1104 and 0x2107, calling into the mask ROM for any other chip. The C5's real value is not known;
+     * 0x2107, the newest the software knows, keeps it out of the mask ROM, which is not emulated.
+     */
+    case 0x20030300:
+        return value == 0xa ? 0x2107 : value;
     case 0x2003264c:          /* PLL control (ecust.dll 0x800a1970): bit 4 = locked */
         return value | 0x10;
     /*
@@ -223,10 +240,25 @@ static void c5_xti(hwaddr addr, uint8_t byte)
     }
 }
 
+/*
+ * Hardware semaphores at 0x20040204 + 4 n, shared by the ARM and the DSP (cellular software 0xc63d76f4 / 0xc63d770c): a read
+ * that returns 1 or more takes the semaphore and one that returns 0 finds it taken; writing releases it (the software
+ * writes 0xffffffff). Nothing else takes them here, so a read after a release always succeeds.
+ */
+#define C5_SEM_BASE     0x20040204
+#define C5_NSEM         32
+static bool c5_sem_taken[C5_NSEM];
+
 static uint64_t c5_window_read(void *opaque, hwaddr offset, unsigned size)
 {
     C5Window *w = opaque;
     hwaddr addr = w->base + offset;
+    if (addr >= C5_SEM_BASE && addr < C5_SEM_BASE + 4 * C5_NSEM) {
+        bool *taken = &c5_sem_taken[(addr - C5_SEM_BASE) >> 2];
+        uint32_t got = !*taken;
+        *taken = true;
+        return got;
+    }
     uint32_t word = c5_status(addr & ~3, w->regs[offset >> 2]);
     if (!w->seen[offset >> 2]) {
         w->seen[offset >> 2] = 1;
@@ -249,6 +281,8 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_intc_enable(value, false);
     } else if (addr == 0x200401a4 || addr == 0x200401c4) {
         c5_tick_start(value);
+    } else if (addr >= C5_SEM_BASE && addr < C5_SEM_BASE + 4 * C5_NSEM) {
+        c5_sem_taken[(addr - C5_SEM_BASE) >> 2] = false;
     }
     uint32_t *reg = &w->regs[offset >> 2];
     *reg = deposit32(*reg, (offset & 3) * 8, size * 8, value);
@@ -327,6 +361,27 @@ static void nokia_c5_init(MachineState *machine)
     }
     bootrom[0x1208 / 2 - 0x800] = cpu_to_le16(0x2001);   /* movs r0, #1 */
     bootrom[0x120a / 2 - 0x800] = cpu_to_le16(0x4770);   /* bx lr */
+    /*
+     * The secure monitor (MVBAR, set by the loader stub, is a virtual address; the kernel maps this ROM page at
+     * C5_BOOTROM_LINEAR). The kernel (0x8010cff8) and the cellular software (0xc636a740) call Nokia's TrustZone secure
+     * environment with SMC #0 to run its protected applications (PA_SIMLOC30, PA_ESN, PA_DEVLOCK, PA_DRM, PA_CRYPT, ...;
+     * r0 = PA storage, r1 = function, r2.. = arguments). On return r4 says what the normal world does next (1 = done, result
+     * in r0; 2..5 = callbacks into the normal world) and anything else ends in a hang (0xc636aac4).
+     *
+     * The secure environment and its signed applications are not emulated, and their answers (lock states, device
+     * identities) are not invented: every call returns "done" with an error, as on a phone whose secure side refused it.
+     */
+    static const uint32_t monitor[] = {
+        [0x08 / 4] = 0xea000004,   /* +08 SMC vector: b +0x20 */
+        [0x20 / 4] = 0xe3a04001,   /* +20 mov r4, #1        done */
+        [0x24 / 4] = 0xe3e00000,   /* +24 mvn r0, #0        error */
+        [0x28 / 4] = 0xe1b0f00e,   /* +28 movs pc, lr */
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(monitor); i++) {
+        uint16_t *at = &bootrom[(C5_MONITOR - 0x1000) / 2 + 2 * i];
+        at[0] = cpu_to_le16(monitor[i] ? monitor[i] & 0xffff : 0xdeff);
+        at[1] = cpu_to_le16(monitor[i] ? monitor[i] >> 16 : 0xdeff);
+    }
     memory_region_init_rom(&c5.bootrom, NULL, "c5.bootrom", 192 * KiB, &error_fatal);
     memory_region_add_subregion(sysmem, C5_BOOTROM_BASE, &c5.bootrom);
     rom_add_blob_fixed("c5.bootrom.services", bootrom, sizeof(bootrom), C5_BOOTROM_BASE + 0x1000);
@@ -348,23 +403,26 @@ static void nokia_c5_init(MachineState *machine)
         exit(1);
     }
 
-    /* The loader stub: L2 Aux Control and enable, r2 = record list, r0 = r1 = r3 = 0, then the ROM's restart vector. */
-    static uint8_t stub[0x40];
+    /* The loader stub: L2 Aux Control and enable, MVBAR (the monitor below), r2 = record list, r0 = r1 = r3 = 0, then the ROM. */
+    static uint8_t stub[0x44];
     static const uint32_t code[] = {
-        0xe59f0020,   /* 00 ldr r0, [pc, #0x20] -> 0x28 L2CC base */
-        0xe59f1020,   /* 04 ldr r1, [pc, #0x20] -> 0x2c aux value */
+        0xe59f0028,   /* 00 ldr r0, [pc, #0x28] -> 0x30 L2CC base */
+        0xe59f1028,   /* 04 ldr r1, [pc, #0x28] -> 0x34 aux value */
         0xe5801104,   /* 08 str r1, [r0, #0x104] */
         0xe3a01001,   /* 0c mov r1, #1 */
         0xe5801100,   /* 10 str r1, [r0, #0x100] */
-        0xe59f2014,   /* 14 ldr r2, [pc, #0x14] -> 0x30 records */
-        0xe3a00000,   /* 18 mov r0, #0 */
-        0xe3a01000,   /* 1c mov r1, #0 */
-        0xe3a03000,   /* 20 mov r3, #0 */
-        0xe59ff008,   /* 24 ldr pc, [pc, #8]    -> 0x34 ROM */
-        C5_L2CC_BASE, /* 28 */
-        C5_L2_AUX,    /* 2c */
-        C5_RECORDS,   /* 30 */
-        C5_ROM_PHYS,  /* 34 */
+        0xe59f0024,   /* 14 ldr r0, [pc, #0x24] -> 0x40 monitor */
+        0xee0c0f30,   /* 18 mcr p15, 0, r0, c12, c0, 1   MVBAR */
+        0xe59f2014,   /* 1c ldr r2, [pc, #0x14] -> 0x38 records */
+        0xe3a00000,   /* 20 mov r0, #0 */
+        0xe3a01000,   /* 24 mov r1, #0 */
+        0xe3a03000,   /* 28 mov r3, #0 */
+        0xe59ff008,   /* 2c ldr pc, [pc, #8]    -> 0x3c ROM */
+        C5_L2CC_BASE, /* 30 */
+        C5_L2_AUX,    /* 34 */
+        C5_RECORDS,   /* 38 */
+        C5_ROM_PHYS,  /* 3c */
+        C5_BOOTROM_LINEAR + C5_MONITOR,   /* 40 */
     };
     for (size_t i = 0; i < ARRAY_SIZE(code); i++) {
         c5_put32(stub + 4 * i, code[i]);
@@ -450,9 +508,9 @@ static void nokia_c5_init(MachineState *machine)
 
 static void nokia_c5_machine_init(MachineClass *mc)
 {
-    mc->desc = "Nokia C5-00 (RM-645, RAPU RapuYama, ARM1136)";
+    mc->desc = "Nokia C5-00 (RM-645, RAPU RapuYama, ARM1176)";
     mc->init = nokia_c5_init;
-    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm1136");
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm1176");   /* SMC: ARMv6Z, see the monitor */
     /*
      * The phone has 128 MiB, but there the core ROM is not a RAM copy; here the 47..51 MiB image sits in RAM, and with
      * 128 MiB the kernel faults "RAM-ALLOC -6". 256 MiB leaves the system the memory it expects.
