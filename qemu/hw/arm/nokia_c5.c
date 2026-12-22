@@ -247,6 +247,28 @@ static void c5_xti(hwaddr addr, uint8_t byte)
 }
 
 /*
+ * CBUS controller at 0x20030700, Nokia's serial bus to the power ASIC (cellular software hw_csm.c 0xc63ea932 / 0xc63ea998):
+ *   +0x04 enable, +0x08 busy, +0x18 read command and +0x1c write command (device << 6 | 0x20 on reads | register), +0x20 data,
+ *   +0x2c bit count. 8 devices of 32 registers of 16 bits; transfers finish at once here.
+ * Device 1 is the power ASIC ("Gazoo"). Its register 0 is the ID: type 12:8, major 7:4, minor 3:0. The software
+ * (em_hal_gazoo.c, 0xc633444c) accepts type 0x0c up to 3.5 and type 0x10 4.0; which one the C5 has is not known and 0x0c 3.5 is
+ * used. The other registers only keep what is written.
+ */
+#define C5_CBUS_BASE    0x20030700
+static uint16_t c5_cbus[8][32] = { [1][0] = 0x0c35 };
+
+static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
+{
+    uint16_t *reg = &c5_cbus[(command >> 6) & 7][command & 0x1f];
+    qemu_log_mask(LOG_UNIMP, "cbus: %s %u.%02x %04x\n", write ? "write" : "read ", (command >> 6) & 7, command & 0x1f,
+                  write ? data & 0xffff : *reg);
+    if (write && (command & 0x1f)) {
+        *reg = data;
+    }
+    return *reg;
+}
+
+/*
  * Hardware semaphores at 0x20040204 + 4 n, shared by the ARM and the DSP (cellular software 0xc63d76f4 / 0xc63d770c): a read
  * that returns 1 or more takes the semaphore and one that returns 0 finds it taken; writing releases it (the software
  * writes 0xffffffff). Nothing else takes them here, so a read after a release always succeeds.
@@ -282,10 +304,10 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         return;
     }
     /*
-     * The cellular software's trace (0x4015f000 and 0x401ef000 channels): a header word at +0, then format strings and
+     * The cellular software's trace (4 KiB channels from 0x40140000): a header word at +0, then format strings and
      * arguments as words. Printed as text, one message per header, after "[isa]".
      */
-    if ((addr & ~0xfff) == 0x4015f000 || (addr & ~0xfff) == 0x401ef000) {
+    if (addr >= 0x40140000 && addr < 0x40200000) {
         if ((addr & 0xfff) == 0) {
             fputs("\n[isa]", stderr);
         }
@@ -302,6 +324,11 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_tick_start(value);
     } else if (addr >= C5_SEM_BASE && addr < C5_SEM_BASE + 4 * C5_NSEM) {
         c5_sem_taken[(addr - C5_SEM_BASE) >> 2] = false;
+    }
+    if (addr == C5_CBUS_BASE + 0x18) {
+        w->regs[(C5_CBUS_BASE + 0x20 - w->base) >> 2] = c5_cbus_command(value, false, 0);
+    } else if (addr == C5_CBUS_BASE + 0x1c) {
+        c5_cbus_command(value, true, w->regs[(C5_CBUS_BASE + 0x20 - w->base) >> 2]);
     }
     uint32_t *reg = &w->regs[offset >> 2];
     *reg = deposit32(*reg, (offset & 3) * 8, size * 8, value);
