@@ -967,7 +967,12 @@ static bool c5_i2c_access(hwaddr addr, bool write, uint32_t *value, uint32_t sla
  */
 #define C5_CBUS_BASE    0x20030700
 #define C5_ADC_VBAT     8
-static uint16_t c5_cbus[8][32] = { [1][0] = 0x0c35 };
+/*
+ * Device 2 register 2 holds input levels and is read-only (table 0xc6674ec4). Bit 13 is the SIM detect input (0xc638bbd4). It
+ * follows the battery's BSI contact, not the card (RM-645 service manual, page 160), so with a battery it is assumed to be 1. The
+ * SIM controller (0x20038300) never gets an answer to reset: the software tries 1.8 V and 3 V, 2 s each, and finds the slot empty.
+ */
+static uint16_t c5_cbus[8][32] = { [1][0] = 0x0c35, [2][2] = 0x2000 };
 static const uint16_t c5_adc[32] = { [C5_ADC_VBAT] = 588 };
 
 /*
@@ -1003,7 +1008,7 @@ static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
     if (write && number == C5_ASIC_ISR && (device == 1 || device == 2)) {
         *reg &= ~data;                         /* writing 1 clears: the handler acknowledges one source this way (0xc63eac8a) */
         c5_gpio_update();
-    } else if (write && number && !(device == 1 && number == C5_ASIC_STATUS)) {
+    } else if (write && number && !(device == 1 && number == C5_ASIC_STATUS) && !(device == 2 && number == 2)) {
         *reg = data;
         if ((device == 1 || device == 2) && number == C5_ASIC_IMR(device)) {
             c5_gpio_update();
