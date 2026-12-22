@@ -1899,6 +1899,41 @@ static void c5_put32(uint8_t *at, uint32_t value)
     at[0] = value; at[1] = value >> 8; at[2] = value >> 16; at[3] = value >> 24;
 }
 
+/*
+ * -M nokia-c5,security-test=pass (off by default). The cellular software's start-up self-test ST_SECURITY_TEST fails here,
+ * because the secure environment returns errors, and then the phone switches itself off. With the option the verdict of that one
+ * test is ignored: in the copy of SOS-ISASW in the emulator's RAM, the branch taken when the server's answer is not "passed" is
+ * replaced by a NOP (C5-00 071.005 at 0xc63e254c). The firmware files do not change, and the calls about identity, SIM lock,
+ * certificates and DRM go on returning errors.
+ */
+static bool c5_security_test_pass;
+
+static char *c5_get_security_test(Object *obj, Error **errp)
+{
+    return g_strdup(c5_security_test_pass ? "pass" : "real");
+}
+
+static void c5_set_security_test(Object *obj, const char *value, Error **errp)
+{
+    if (strcmp(value, "pass") && strcmp(value, "real")) {
+        error_setg(errp, "security-test is \"real\" or \"pass\"");
+        return;
+    }
+    c5_security_test_pass = !strcmp(value, "pass");
+}
+
+static void c5_ignore_security_verdict(uint8_t *image, size_t length)
+{
+    /* ldrb r0,[r0,#1]; cmp r0,#0x1c; bne fail; ldrb r0,[r5,#2]; cmp r0,#1; bne fail */
+    static const uint8_t test[12] = { 0x40, 0x78, 0x1c, 0x28, 0x08, 0xd1, 0xa8, 0x78, 0x01, 0x28, 0x05, 0xd1 };
+    uint8_t *at = memmem(image, length, test, sizeof(test));
+    if (!at || memmem(at + 1, image + length - at - 1, test, sizeof(test))) {
+        error_report("nokia-c5: security-test=pass: the self-test was not found in this SOS-ISASW");
+        exit(1);
+    }
+    stw_le_p(at + 10, 0x46c0);
+}
+
 static void nokia_c5_init(MachineState *machine)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -2145,6 +2180,9 @@ static void nokia_c5_init(MachineState *machine)
             }
             memcpy(toc + e, pack + e, 0x20);
             c5_put32(toc + e, load - C5_TOC);
+            if (c5_security_test_pass && !memcmp(pack + e + 0x14, "SOS-ISASW", 9)) {
+                c5_ignore_security_verdict((uint8_t *)pack + offset, length);
+            }
             rom_add_blob_fixed("c5.image", pack + offset, length, load);
         }
     }
@@ -2163,6 +2201,9 @@ static void nokia_c5_machine_init(MachineClass *mc)
     mc->default_ram_size = 256 * MiB;
     mc->default_ram_id = "c5.sdram";
     mc->ignore_memory_transaction_failures = false;
+    object_class_property_add_str(OBJECT_CLASS(mc), "security-test", c5_get_security_test, c5_set_security_test);
+    object_class_property_set_description(OBJECT_CLASS(mc), "security-test",
+        "real (default), or pass: ignore the failed security self-test of the cellular software");
 }
 
 DEFINE_MACHINE("nokia-c5", nokia_c5_machine_init)
