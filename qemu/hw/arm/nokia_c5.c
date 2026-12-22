@@ -43,8 +43,10 @@
  */
 #define C5_ROM_PHYS     (C5_SDRAM_BASE + 1 * MiB)
 #define C5_ROM_SIZE     0x04000000   /* iRomSize: C5 0x2f00000, E52 0x3300000 */
+#define C5_ISASW_PHYS   (C5_ROM_PHYS + C5_ROM_SIZE)
 #define C5_STUB_BASE    0x00000000
 #define C5_L2CC_BASE    0x20500000
+#define C5_BOOTROM_BASE 0xfffd0000
 /* 8 ways of 32 KiB = 256 KiB: an assumption (the RAPU's L2 size is not documented); the kernel only needs a valid geometry. */
 #define C5_L2_AUX       ((8 << 13) | (2 << 17))
 /*
@@ -57,6 +59,7 @@
 typedef struct {
     MemoryRegion sram;
     MemoryRegion stub;
+    MemoryRegion bootrom;
 } NokiaC5State;
 
 static NokiaC5State c5;
@@ -71,7 +74,6 @@ static const struct {
     { "rapu.09000000",  0x09000000, 64 * KiB },
     { "rapu.20000000",  0x20000000, 16 * MiB },   /* 0x20010000 .. 0x20700000, chip ID 0x20030300 */
     { "rapu.40000000",  0x40000000, 2 * MiB },    /* 0x40000000, 0x40100000 */
-    { "rapu.bootrom",   0xfffd0000, 192 * KiB },
 };
 
 /*
@@ -258,6 +260,21 @@ static void nokia_c5_init(MachineState *machine)
      * super page only when Control (0x100) reads 1, i.e. when the loader already enabled it, and the kernel (0x8006b544)
      * sizes the cache from Aux Control (0x104): bits 16:13 associativity, 19:17 way size. The loader stub below sets both.
      */
+    /*
+     * RAPU mask ROM at 0xfffd0000 (not part of the firmware files). The bootstrap calls its service at 0xfffd1209 (Thumb) to
+     * verify the ISA software it found in the image table (0x80002848) and faults unless it returns 1. Stand-in: that entry
+     * returns 1; any other entry falls into an undefined instruction so it shows in the trace.
+     */
+    static uint16_t bootrom[0x800];
+    for (size_t i = 0; i < ARRAY_SIZE(bootrom); i++) {
+        bootrom[i] = cpu_to_le16(0xdeff);            /* udf #0xff */
+    }
+    bootrom[0x1208 / 2 - 0x800] = cpu_to_le16(0x2001);   /* movs r0, #1 */
+    bootrom[0x120a / 2 - 0x800] = cpu_to_le16(0x4770);   /* bx lr */
+    memory_region_init_rom(&c5.bootrom, NULL, "c5.bootrom", 192 * KiB, &error_fatal);
+    memory_region_add_subregion(sysmem, C5_BOOTROM_BASE, &c5.bootrom);
+    rom_add_blob_fixed("c5.bootrom.services", bootrom, sizeof(bootrom), C5_BOOTROM_BASE + 0x1000);
+
     DeviceState *l2 = qdev_new("l2x0");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(l2), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(l2), 0, C5_L2CC_BASE, 1);
@@ -266,7 +283,7 @@ static void nokia_c5_init(MachineState *machine)
         error_report("nokia-c5: give the core ROM with -kernel (scripts/run-c5.sh makes it from the firmware)");
         exit(1);
     }
-    if (machine->ram_size < C5_ROM_SIZE + 32 * MiB) {
+    if (machine->ram_size < C5_ROM_SIZE + 48 * MiB) {
         error_report("nokia-c5: -m must leave room for the 64 MiB core ROM");
         exit(1);
     }
@@ -299,12 +316,20 @@ static void nokia_c5_init(MachineState *machine)
     rom_add_blob_fixed("c5.stub", stub, sizeof(stub), C5_STUB_BASE);
 
     /* Records: {type, total length, data...}. The RAM bank lists all of SDRAM. */
-    static uint8_t rec[4 * 18];
+    static uint8_t rec[4 * 32];
     static const uint32_t words[] = {
         4, 16, 0, C5_SDRAM_BASE,       /* RAM bank: +8 size (filled below), +0xc base (bootstrap 0x80001ad8) */
         0x16, 16, 0, 0,
         0x0d, 12, 0,
         0x0a, 12, C5_TOC,
+        /*
+         * ecust.dll (0x800a04dc) faults "RapidoVariant 0x2e0" unless types 5, 0xa, 0x12, 0x15 and 0x16 are all present. It
+         * fills 5 (+0xc = internal SRAM, 0xc6018000) and 0x12 (+8 = mask ROM services, 0xc6071200) itself; their loader
+         * contents are not known, so they are empty here.
+         */
+        0x05, 16, 0, 0,
+        0x12, 12, 0,
+        0x15, 12, 0,
         2, 8,                          /* end */
     };
     for (size_t i = 0; i < ARRAY_SIZE(words); i++) {
@@ -319,8 +344,24 @@ static void nokia_c5_init(MachineState *machine)
      * The bootstrap asks for "SOS-ISASW" (modem software, optional: skipped when absent); SOS-CORE1/2, SOS-USER, SOS-EXT0 are
      * named next to it. Empty for now: only the end marker.
      */
-    static uint8_t toc[0x20];
+    static uint8_t toc[0x40];
     memset(toc, 0xff, sizeof(toc));
+    if (machine->initrd_filename) {
+        /*
+         * The cellular (ISA) software, flash area SOS*ISASW, given with -initrd: karap.dll looks it up by name ("SOS-ISASW",
+         * 0x8009bd6c) and faults "Codecheck" when it is missing. It is a Nokia container (magic 0x809795a3, checked by the
+         * bootstrap at 0x800029e0) and is loaded as flashed, after the ROM.
+         */
+        int size = load_image_targphys(machine->initrd_filename, C5_ISASW_PHYS, 16 * MiB);
+        if (size < 0) {
+            error_report("nokia-c5: cannot load the ISA software %s", machine->initrd_filename);
+            exit(1);
+        }
+        memset(toc, 0, 0x20);
+        c5_put32(toc + 0x00, C5_ISASW_PHYS - C5_TOC);
+        c5_put32(toc + 0x04, size);
+        memcpy(toc + 0x14, "SOS-ISASW", 9);
+    }
     rom_add_blob_fixed("c5.toc", toc, sizeof(toc), C5_TOC);
 }
 
