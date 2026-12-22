@@ -36,6 +36,8 @@
 #include "sysemu/block-backend.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
+#include "ui/input.h"
+#include "qemu/guest-random.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
 #include "target/arm/cpregs.h"
@@ -154,8 +156,9 @@ static void c5_intc_enable(uint32_t n, bool on)
 
 /*
  * Software interrupts (karap.dll 0x8009a788 raise, 0x8009a7b4 clear, 0x8009a7e0 pending): 0x20040284 sets and 0x20040288 clears
- * bits of 0x20040280. Bits 12..15 are interrupts 0x1e..0x21: 0x1e and 0x1f in karap.dll, 0x20 and 0x21 are the cellular
- * software's delayed message and function queues (fiqueue.c, 0xc63bb3f0 / 0xc63bb460). sisa_wrapper.dll runs every call into the cellular software
+ * bits of 0x20040280. Bit n is interrupt 0x12 + n. Bits 0..5 are the doorbells between the ARM and the DSP (see c5_dsp_step). Bits
+ * 12..15 are interrupts 0x1e..0x21: 0x1e and 0x1f in karap.dll, 0x20 and 0x21 are the cellular software's delayed message and
+ * function queues (fiqueue.c, 0xc63bb3f0 / 0xc63bb460). sisa_wrapper.dll runs every call into the cellular software
  * from the handler of 0x1e (0x80102550).
  */
 static uint32_t c5_swi;
@@ -163,8 +166,97 @@ static uint32_t c5_swi;
 static void c5_swi_set(uint32_t value)
 {
     c5_swi = value;
-    for (int bit = 12; bit < 16; bit++) {
+    for (int bit = 0; bit < 16; bit++) {
         c5_set_irq(0x12 + bit, (c5_swi >> bit) & 1);
+    }
+}
+
+/*
+ * The DSP. It is a TI C55x that runs its own program (flash area SOS*DSP0), which is not emulated. This stands in for its end of
+ * the mailbox to the cellular software (MDI: hal_mdi.c 0xc63c82b8, hw_mdi_rap.c 0xc63c9020 / 0xc63c9080), so that the software
+ * finds a DSP that is present and takes its messages, and does nothing else: every request to it is logged and left without
+ * an answer.
+ *
+ *   Doorbells: the ARM sets 0 (message sent), 2 (message taken) and 4 (start-up); the DSP sets 1 (message sent), 3 (message
+ *   taken, only needed by a full mailbox) and 5 (start-up). The receiver clears the bit.
+ *   Mailboxes in internal SRAM: +0x3ce0 to the DSP, +0x3df0 from it. The first word has the sender's write index (15:0) and, for
+ *   the other direction, its read index (31:16), both 0..31; then 16 cells of 16 bytes. Byte 0xb of a cell has the flags: 4 =
+ *   Phonet message, with 2 = long, payload in SDRAM at the offset in +0xc; 8 = control, kind in byte 0xa (1 start-up, 2 give back
+ *   up to 3 buffers: offsets at +0, +4 and +0xc, which of them in byte 8).
+ *   Start-up: the DSP sets 5, the ARM answers with 4, the DSP sets 5 again, the ARM clears the mailboxes and sends kind 1.
+ *
+ * A Phonet device is registered by its first message (pn_reg_host.c 0xc63cb3c0), and the start-up of the cellular software waits
+ * for device 0x7c (PN_DEV_DSP_MAIN, 0xc63b484a). The first message of the real DSP is not known. Here it is the request for the
+ * ISI version that every Phonet object answers (resource 0xf0, message 0x12).
+ */
+#define C5_DSP_IN       (C5_SRAM_BASE + 0x3ce0)
+#define C5_DSP_OUT      (C5_SRAM_BASE + 0x3df0)
+static QEMUTimer *c5_dsp_timer;
+
+static void c5_dsp_kick(void)
+{
+    timer_mod(c5_dsp_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * SCALE_US);
+}
+
+static bool c5_dsp_send(const uint8_t *cell)
+{
+    uint32_t out = address_space_ldl_le(&address_space_memory, C5_DSP_OUT, MEMTXATTRS_UNSPECIFIED, NULL);
+    uint32_t in = address_space_ldl_le(&address_space_memory, C5_DSP_IN, MEMTXATTRS_UNSPECIFIED, NULL);
+    if (((out - (in >> 16)) & 0x1f) >= 16) {
+        return false;
+    }
+    cpu_physical_memory_write(C5_DSP_OUT + 4 + 16 * (out & 0xf), cell, 16);
+    address_space_stl_le(&address_space_memory, C5_DSP_OUT, deposit32(out, 0, 16, (out + 1) & 0x1f), MEMTXATTRS_UNSPECIFIED, NULL);
+    c5_swi_set(c5_swi | 1 << 1);
+    return true;
+}
+
+static void c5_dsp_step(void *opaque)
+{
+    static const uint8_t hello[16] = {
+        0x12, 0x00, 0x7c, 0xf0, 0x00, 0x06, 0x00, 0x00,   /* medium MDI, receiver, sender, resource, length, objects */
+        0x01, 0x12, 0x00, 0x04, 0x00, 0x00,               /* transaction, message, -, flags, data */
+    };
+    if (c5_swi & 1 << 4) {
+        if (c5_swi & 1 << 5) {                            /* the first one is not taken yet */
+            c5_dsp_kick();
+            return;
+        }
+        c5_swi_set((c5_swi & ~(1 << 4)) | 1 << 5);
+    }
+    if (!(c5_swi & 1 << 0)) {
+        return;
+    }
+    c5_swi_set(c5_swi & ~(1 << 0));
+    for (;;) {
+        uint32_t in = address_space_ldl_le(&address_space_memory, C5_DSP_IN, MEMTXATTRS_UNSPECIFIED, NULL);
+        uint32_t out = address_space_ldl_le(&address_space_memory, C5_DSP_OUT, MEMTXATTRS_UNSPECIFIED, NULL);
+        uint32_t read = (out >> 16) & 0x1f;
+        uint8_t cell[16], reply[16] = { 0 };
+        bool sent = true;
+        if (read == (in & 0x1f)) {
+            break;
+        }
+        cpu_physical_memory_read(C5_DSP_IN + 4 + 16 * (read & 0xf), cell, sizeof(cell));
+        if (cell[0xb] & 8) {
+            if (cell[0xa] == 1) {
+                sent = c5_dsp_send(hello);
+            }
+        } else if (cell[0xb] & 2) {
+            memcpy(reply, cell + 0xc, 4);                 /* the buffer goes back to the cellular software */
+            reply[8] = 1;
+            reply[0xa] = 2;
+            reply[0xb] = 8;
+            sent = c5_dsp_send(reply);
+        }
+        if (!sent) {                                      /* the way back is full: go on when the ARM has made room */
+            c5_swi_set(c5_swi | 1 << 0);
+            return;
+        }
+        qemu_log_mask(LOG_UNIMP, "dsp: %08x %08x %08x %08x\n", ldl_be_p(cell), ldl_be_p(cell + 4), ldl_be_p(cell + 8),
+                      ldl_be_p(cell + 12));
+        address_space_stl_le(&address_space_memory, C5_DSP_OUT, deposit32(address_space_ldl_le(&address_space_memory, C5_DSP_OUT,
+                             MEMTXATTRS_UNSPECIFIED, NULL), 16, 16, (read + 1) & 0x1f), MEMTXATTRS_UNSPECIFIED, NULL);
     }
 }
 
@@ -344,41 +436,57 @@ static void c5_xti(hwaddr addr, uint8_t byte)
  * the bq24156; which of the two the C5 has, and its revision, are not known: part 0 revision 3 is assumed. The registers
  * start at the datasheet's reset values with no USB power, and the register address goes up after each byte.
  */
-static struct {
-    uint8_t reg[5], pointer;
-} c5_charger = { .reg = { 0x40, 0x30, 0x0a, 0x43, 0x89 } };
+static struct C5Slave {
+    uint8_t address, reg[5], pointer;
+} c5_slaves[] = {
+    { .address = 0x6b, .reg = { 0x40, 0x30, 0x0a, 0x43, 0x89 } },
+    /*
+     * TI TPA6130A2 headphone amplifier (hw_audio_tpa6130.c 0xc6307c04): 1 control, 2 volume and mute, 3 output impedance, 4
+     * version, which reads 2 (Linux tpa6130a2.c knows 1 and 2, the cellular software takes both). Register 0 does not exist.
+     */
+    { .address = 0x60, .reg = { 0, 0, 0xc0, 0, 2 } },
+};
 
-static bool c5_slave_present(int bus, uint32_t slave)
+/* Both are on the bus at 0x20032500. */
+static struct C5Slave *c5_slave(int bus, uint32_t address)
 {
-    return bus == 2 && slave == 0x6b;
+    for (int i = 0; bus == 2 && i < ARRAY_SIZE(c5_slaves); i++) {
+        if (c5_slaves[i].address == address) {
+            return &c5_slaves[i];
+        }
+    }
+    return NULL;
 }
 
-static void c5_slave_write(uint8_t value, bool first)
+static void c5_slave_write(struct C5Slave *s, uint8_t value, bool first)
 {
-    uint8_t n = c5_charger.pointer;
     if (first) {
-        c5_charger.pointer = value;
+        s->pointer = value;
         return;
     }
-    if (n == 0) {
-        c5_charger.reg[0] = (c5_charger.reg[0] & ~0x40) | (value & 0x40);   /* EN_STAT; bit 7 resets the timer */
+    uint8_t n = s->pointer++;
+    if (s->address == 0x60) {
+        if (n >= 1 && n <= 3) {
+            s->reg[n] = value;
+        }
+    } else if (n == 0) {
+        s->reg[0] = (s->reg[0] & ~0x40) | (value & 0x40);   /* EN_STAT; bit 7 resets the timer */
     } else if (n == 4) {
-        c5_charger.reg[4] = value | 0x80;                                   /* bit 7 is reset and reads 1 */
+        s->reg[4] = value | 0x80;                           /* bit 7 is reset and reads 1 */
         if (value & 0x80) {
-            c5_charger.reg[1] = 0x30;
-            c5_charger.reg[2] = 0x0a;
-            c5_charger.reg[4] = 0x89;
+            s->reg[1] = 0x30;
+            s->reg[2] = 0x0a;
+            s->reg[4] = 0x89;
         }
     } else if (n < 3) {
-        c5_charger.reg[n] = value;
+        s->reg[n] = value;
     }
-    c5_charger.pointer++;
 }
 
-static uint8_t c5_slave_read(void)
+static uint8_t c5_slave_read(struct C5Slave *s)
 {
-    uint8_t n = c5_charger.pointer++;
-    return n < ARRAY_SIZE(c5_charger.reg) ? c5_charger.reg[n] : 0;
+    uint8_t n = s->pointer++;
+    return n < ARRAY_SIZE(s->reg) ? s->reg[n] : 0;
 }
 
 /*
@@ -403,7 +511,8 @@ static struct {
     hwaddr base;
     int irq;
     uint32_t ie, stat, buf, cnt, left;
-    bool active, transmit, first, stop, drained, absent;
+    bool active, transmit, first, stop, drained;
+    struct C5Slave *slave;
 } c5_i2c[] = {
     { 0x20032200, 0x96 },   /* i2c0.dll 0x800b32f0 */
     { 0x20032300, 0x99 },
@@ -412,7 +521,7 @@ static struct {
 
 static void c5_i2c_update(int i)
 {
-    if (c5_i2c[i].active && c5_i2c[i].absent &&
+    if (c5_i2c[i].active && !c5_i2c[i].slave &&
         (!c5_i2c[i].transmit || !c5_i2c[i].left ||
          c5_i2c[i].cnt - c5_i2c[i].left > extract32(c5_i2c[i].buf, 0, 6))) {
         c5_i2c[i].active = false;
@@ -474,12 +583,12 @@ static bool c5_i2c_access(hwaddr addr, bool write, uint32_t *value, uint32_t sla
             }
             if (write) {
                 qemu_log_mask(LOG_UNIMP, "i2c%d: -> %02x\n", i, *value & 0xff);
-                if (!c5_i2c[i].absent) {
-                    c5_slave_write(*value, c5_i2c[i].first);
+                if (c5_i2c[i].slave) {
+                    c5_slave_write(c5_i2c[i].slave, *value, c5_i2c[i].first);
                 }
                 c5_i2c[i].first = false;
             } else {
-                *value = c5_slave_read();
+                *value = c5_i2c[i].slave ? c5_slave_read(c5_i2c[i].slave) : 0;
                 qemu_log_mask(LOG_UNIMP, "i2c%d: <- %02x\n", i, *value);
             }
             c5_i2c[i].left--;
@@ -495,11 +604,10 @@ static bool c5_i2c_access(hwaddr addr, bool write, uint32_t *value, uint32_t sla
                 c5_i2c[i].active = false;
                 c5_i2c[i].stat = 0;
             } else if (write && (*value & 1)) {
-                bool present = c5_slave_present(i, slave);
+                c5_i2c[i].slave = c5_slave(i, slave);
                 qemu_log_mask(LOG_UNIMP, "i2c%d: start %s slave 0x%02x, %u bytes%s\n", i,
                               *value & (1 << 9) ? "write" : "read ", slave, c5_i2c[i].cnt,
-                              present ? "" : ": no such device");
-                c5_i2c[i].absent = !present;
+                              c5_i2c[i].slave ? "" : ": no such device");
                 c5_i2c[i].active = c5_i2c[i].first = true;
                 c5_i2c[i].drained = false;
                 c5_i2c[i].transmit = (*value >> 9) & 1;
@@ -561,6 +669,213 @@ static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
         return (*reg & ~0x3ff) | (*reg & 0x400 ? c5_adc[channel] : 0);
     }
     return *reg;
+}
+
+/*
+ * GPIO (egpio.dll 0x800a37a4..0x800a4694). Pin p has its pad in bank p / 32, bit p % 32:
+ *   0x20031990 + 0x10 bank   output level, +4 set, +8 clear
+ *   0x200319f0 + 0x10 bank   direction (1 = output), +4 make inputs, +8 make outputs
+ * and its input is line l = p (p < 0x58) or p - 0x12 (p >= 0x6a) in bank l / 32, bit l % 32 of 0x20033400 + 0x40 bank:
+ *   +0x04 bank enable, +0x08 level, +0x0c pending, +0x10 / +0x14 set / clear enable, +0x18 enabled, +0x20 acknowledge,
+ *   +0x28 / +0x2c edge / level, +0x34 / +0x38 high (rising) / low (falling); interrupt 0x13c + l (l < 0x58) or 0xca + l
+ * (table 0x800a4830). That +0x28 is "edge" is assumed: the power ASIC's line uses it with "rising", the keypad +0x2c with "low".
+ * Only the lines of the keypad are connected here.
+ *
+ * Keypad (ekeyb.dll): a matrix of inputs, pulled up, and outputs that the driver drives low, so a pressed key pulls its input
+ * low. The pins and the key codes (Symbian TStdScanCode) are read from the driver's own tables in the ROM, after its string
+ * "KeypadThread": +0x10 input pins (8 words), +0x30 output pins (8 words), +0x50 number of inputs, +0x54 number of outputs,
+ * +0x58 key codes, 8 words for each input.
+ */
+#define C5_GPIO_PAD     0x20031990
+#define C5_GPIO_DIR     0x200319f0
+#define C5_GPIO_LINE    0x20033400
+static struct {
+    uint32_t in[8], out[8], nin, nout, code[8][8];
+} c5_keypad;
+static uint8_t c5_keys_down[8];                /* for each input, a bit for each output */
+static uint32_t c5_gpio_level[5], c5_gpio_out[5];
+static struct {
+    uint32_t enabled, latched, edge, high, level, active;
+    bool on;
+} c5_gpio[4];
+
+static void c5_gpio_update(void)
+{
+    uint32_t low = 0;
+    for (int o = 0; o < c5_keypad.nout; o++) {
+        uint32_t bank = c5_keypad.out[o] / 32, bit = 1u << c5_keypad.out[o] % 32;
+        low |= (c5_gpio_out[bank] & bit) && !(c5_gpio_level[bank] & bit) ? 1u << o : 0;
+    }
+    for (int i = 0; i < c5_keypad.nin; i++) {
+        uint32_t line = c5_keypad.in[i] < 0x58 ? c5_keypad.in[i] : c5_keypad.in[i] - 0x12;
+        uint32_t bank = line / 32, bit = 1u << line % 32;
+        bool level = !(c5_keys_down[i] & low);
+        bool active = level == !!(c5_gpio[bank].high & bit);
+        c5_gpio[bank].level = level ? c5_gpio[bank].level | bit : c5_gpio[bank].level & ~bit;
+        if (active && !(c5_gpio[bank].active & bit)) {
+            c5_gpio[bank].latched |= bit;
+        }
+        c5_gpio[bank].active = active ? c5_gpio[bank].active | bit : c5_gpio[bank].active & ~bit;
+        bool pending = c5_gpio[bank].edge & bit ? c5_gpio[bank].latched & bit : active;
+        c5_set_irq((line < 0x58 ? 0x13c : 0xca) + line, pending && c5_gpio[bank].on && (c5_gpio[bank].enabled & bit));
+    }
+}
+
+/* Returns true when the register is handled here; the others keep their value in the window. */
+static bool c5_gpio_access(hwaddr addr, bool write, uint32_t *value)
+{
+    if (addr >= C5_GPIO_PAD && addr < C5_GPIO_DIR + 0x50 && (addr < C5_GPIO_PAD + 0x50 || addr >= C5_GPIO_DIR)) {
+        uint32_t *bank = addr < C5_GPIO_DIR ? &c5_gpio_level[(addr - C5_GPIO_PAD) >> 4] : &c5_gpio_out[(addr - C5_GPIO_DIR) >> 4];
+        uint32_t set = addr < C5_GPIO_DIR ? 4 : 8;
+        if ((addr & 0xf) == 0xc || (!write && (addr & 0xf))) {
+            return false;
+        }
+        if (write) {
+            *bank = (addr & 0xf) == 0 ? *value : (addr & 0xf) == set ? *bank | *value : *bank & ~*value;
+            c5_gpio_update();
+        }
+        *value = *bank;
+        return !write;
+    }
+    if (addr < C5_GPIO_LINE || addr >= C5_GPIO_LINE + 0x100) {
+        return false;
+    }
+    int bank = (addr - C5_GPIO_LINE) >> 6;
+    if (!write) {
+        switch (addr & 0x3f) {
+        case 0x08:
+            *value = c5_gpio[bank].level;
+            return true;
+        case 0x0c:
+            *value = (c5_gpio[bank].edge & c5_gpio[bank].latched) | (~c5_gpio[bank].edge & c5_gpio[bank].active);
+            return true;
+        case 0x18:
+            *value = c5_gpio[bank].enabled;
+            return true;
+        }
+        return false;
+    }
+    switch (addr & 0x3f) {
+    case 0x04:
+        c5_gpio[bank].on = *value & 1;
+        break;
+    case 0x10:
+        c5_gpio[bank].enabled |= *value;
+        break;
+    case 0x14:
+        c5_gpio[bank].enabled &= ~*value;
+        break;
+    case 0x20:
+        c5_gpio[bank].latched &= ~*value;
+        break;
+    case 0x28:
+        c5_gpio[bank].edge |= *value;
+        break;
+    case 0x2c:
+        c5_gpio[bank].edge &= ~*value;
+        break;
+    case 0x34:
+        c5_gpio[bank].high |= *value;
+        break;
+    case 0x38:
+        c5_gpio[bank].high &= ~*value;
+        break;
+    }
+    c5_gpio_update();
+    return false;
+}
+
+/*
+ * Two lines the cellular software tests at start-up (hal_st.c); if they fail, it goes to MTC state 8, "self-test failed", and
+ * Symbian switches the phone off.
+ *   MBUS (0xc63e3acc): its receiver, bit 7 of 0x2003380c, follows its transmitter, bit 6 of 0x20033804, inverted.
+ *   SIM (0xc63e3b1e): while bit 13 of the power ASIC's register 0x0e joins them, the data input (line bank 4, bit 5) follows the
+ *   clock output (pad bank 4, bit 16); otherwise it does not. No SIM card is modelled.
+ */
+static void c5_line_read(hwaddr addr, uint32_t mbus, uint32_t *value)
+{
+    if (addr == 0x2003380c) {
+        *value = (*value & ~0x80) | (mbus & 0x40 ? 0 : 0x80);
+    } else if (addr == 0x20033508) {
+        *value = (*value & ~0x20) | ((c5_cbus[1][0x0e] & 0x2000) && (c5_gpio_level[4] & 0x10000) ? 0x20 : 0);
+    }
+}
+
+/* Host keys for the phone's key codes. The keys with another meaning on each model are on F5..F9. */
+static const struct {
+    uint8_t code;
+    QKeyCode key[2];
+} c5_host_keys[] = {
+    { '0', { Q_KEY_CODE_0, Q_KEY_CODE_KP_0 } }, { '1', { Q_KEY_CODE_1, Q_KEY_CODE_KP_1 } },
+    { '2', { Q_KEY_CODE_2, Q_KEY_CODE_KP_2 } }, { '3', { Q_KEY_CODE_3, Q_KEY_CODE_KP_3 } },
+    { '4', { Q_KEY_CODE_4, Q_KEY_CODE_KP_4 } }, { '5', { Q_KEY_CODE_5, Q_KEY_CODE_KP_5 } },
+    { '6', { Q_KEY_CODE_6, Q_KEY_CODE_KP_6 } }, { '7', { Q_KEY_CODE_7, Q_KEY_CODE_KP_7 } },
+    { '8', { Q_KEY_CODE_8, Q_KEY_CODE_KP_8 } }, { '9', { Q_KEY_CODE_9, Q_KEY_CODE_KP_9 } },
+    { '*', { Q_KEY_CODE_KP_MULTIPLY, Q_KEY_CODE_ASTERISK } },
+    { 0x7f, { Q_KEY_CODE_KP_DIVIDE, Q_KEY_CODE_SLASH } },          /* # */
+    { 0x01, { Q_KEY_CODE_BACKSPACE, Q_KEY_CODE_DELETE } },         /* C */
+    { 0x0e, { Q_KEY_CODE_LEFT } }, { 0x0f, { Q_KEY_CODE_RIGHT } }, { 0x10, { Q_KEY_CODE_UP } }, { 0x11, { Q_KEY_CODE_DOWN } },
+    { 0xa7, { Q_KEY_CODE_RET, Q_KEY_CODE_KP_ENTER } },             /* navigation: select */
+    { 0xb4, { Q_KEY_CODE_HOME, Q_KEY_CODE_MENU } },                /* menu */
+    { 0xa4, { Q_KEY_CODE_F1 } }, { 0xa5, { Q_KEY_CODE_F2 } },      /* left and right selection */
+    { 0xc4, { Q_KEY_CODE_F3 } }, { 0xc5, { Q_KEY_CODE_F4 } },      /* call, end */
+    { 0xe4, { Q_KEY_CODE_F5 } }, { 0xec, { Q_KEY_CODE_F6 } }, { 0xf2, { Q_KEY_CODE_F7 } },
+    { 0xab, { Q_KEY_CODE_F9, Q_KEY_CODE_AUDIOMUTE } },
+    { 0xa2, { Q_KEY_CODE_PGUP, Q_KEY_CODE_VOLUMEUP } }, { 0xa3, { Q_KEY_CODE_PGDN, Q_KEY_CODE_VOLUMEDOWN } },
+};
+
+static void c5_key_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
+{
+    InputKeyEvent *key = evt->u.key.data;
+    int qcode = qemu_input_key_value_to_qcode(key->key);
+    for (int k = 0; k < ARRAY_SIZE(c5_host_keys); k++) {
+        if (qcode == Q_KEY_CODE_UNMAPPED || (c5_host_keys[k].key[0] != qcode && c5_host_keys[k].key[1] != qcode)) {
+            continue;
+        }
+        for (int i = 0; i < c5_keypad.nin; i++) {
+            for (int o = 0; o < c5_keypad.nout; o++) {
+                if (c5_keypad.code[i][o] == c5_host_keys[k].code) {
+                    c5_keys_down[i] = deposit32(c5_keys_down[i], o, 1, key->down);
+                    c5_gpio_update();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+static const QemuInputHandler c5_key_handler = {
+    .name = "Nokia keypad",
+    .mask = INPUT_EVENT_MASK_KEY,
+    .event = c5_key_event,
+};
+
+static void c5_keypad_init(const char *rom)
+{
+    g_autofree gchar *data = NULL;
+    gsize size;
+    if (!g_file_get_contents(rom, &data, &size, NULL)) {
+        return;                                /* reported when it is loaded */
+    }
+    char *at = memmem(data, size, "KeypadThread", 12);
+    if (!at || at - data + 0x158 > size) {
+        warn_report("nokia-c5: no keypad tables in the ROM, the keys do not work");
+        return;
+    }
+    uint32_t *to = (uint32_t *)&c5_keypad;
+    for (int i = 0; i < sizeof(c5_keypad) / 4; i++) {
+        to[i] = ldl_le_p(at + 0x10 + 4 * i);
+    }
+    bool good = c5_keypad.nin <= 8 && c5_keypad.nout <= 8;
+    for (int i = 0; good && i < 8; i++) {
+        good = c5_keypad.in[i] < 0x8a && c5_keypad.out[i] < 0x8a;
+    }
+    if (!good) {
+        warn_report("nokia-c5: unknown keypad tables in the ROM, the keys do not work");
+        memset(&c5_keypad, 0, sizeof(c5_keypad));
+        return;
+    }
+    qemu_input_handler_register(NULL, &c5_key_handler);
 }
 
 /*
@@ -753,6 +1068,128 @@ static const MemoryRegionOps c5_vrfb_ops = {
     .impl.max_access_size = 8,
 };
 
+/*
+ * Graphics DMA (TRap2DDmac in dma.dll): channels 0 and 1 at 0x20043100 and 0x20043200, their common registers at 0x20043000;
+ * channel 2 at 0x20042900, common at 0x20042800. Interrupts 0x19e..0x1a0, one per channel. A channel is programmed by a list
+ * in memory: writing the list's address to +0x44 makes it load {register number, value} pairs up to
+ * register 0x11, which is +0x44 itself: the next list, or 0. Registers by number (address = 4 x number), 0x800b0f08:
+ *   4 mode (5 memory to memory; 1 and 2 with a device), 7 source, 0xc destination, 0x12 bytes per element, 0x13 elements,
+ *   0x16 bit 0 last list: interrupt at the end; for the source 8 bytes to the next element, 0xa elements per line - 1, 0xb bytes
+ *   from the last element of a line to the next line; for the destination 0xd, 0xf, 0x10. 9, 0x24, 0xe and 0x25 are 0 in all
+ *   copies seen; their meaning is not known.
+ */
+#define C5_GDMA_LIST    0x44
+typedef struct C5Gdma {
+    hwaddr base;
+    int irq;
+    uint32_t regs[64];
+} C5Gdma;
+static C5Gdma c5_gdma[] = {
+    { 0x20043100, 0x19e }, { 0x20043200, 0x19f }, { 0x20042900, 0x1a0 },
+};
+
+/* The memory behind an address of the rotation engine, else the address itself. */
+static bool c5_gdma_address(hwaddr at, hwaddr *phys)
+{
+    if (at >= C5_VRFB_BASE && at < C5_VRFB_BASE + 256 * MiB) {
+        return c5_vrfb_map(at - C5_VRFB_BASE, phys);
+    }
+    *phys = at;
+    return true;
+}
+
+static void c5_gdma_copy(uint32_t *r)
+{
+    uint32_t from = r[7], to = r[0xc], size = r[0x12], column = 0, row = 0;
+    uint8_t element[64];
+    if (!size || size > sizeof(element) || r[4] != 5 || r[9] || r[0x24] || r[0xe] || r[0x25]) {
+        qemu_log_mask(LOG_UNIMP, "gdma: mode %x, element of %x bytes, %x %x %x %x: not supported\n",
+                      r[4], size, r[9], r[0x24], r[0xe], r[0x25]);
+        return;
+    }
+    if (r[0x13] > 256 * MiB / size) {
+        qemu_log_mask(LOG_GUEST_ERROR, "gdma: %x elements of %x bytes\n", r[0x13], size);
+        return;
+    }
+    for (uint32_t n = r[0x13]; n; n--) {
+        hwaddr a, b;
+        memset(element, 0, size);
+        if (c5_gdma_address(from, &a)) {
+            cpu_physical_memory_read(a, element, size);
+        }
+        if (c5_gdma_address(to, &b)) {
+            cpu_physical_memory_write(b, element, size);
+        }
+        bool end = column++ == r[0xa];
+        from += end ? r[0xb] : r[8];
+        column = end ? 0 : column;
+        end = row++ == r[0xf];
+        to += end ? r[0x10] : r[0xd];
+        row = end ? 0 : row;
+    }
+}
+
+static void c5_gdma_run(C5Gdma *c, uint32_t list)
+{
+    uint32_t *r = c->regs;
+    for (unsigned lists = 0; list; lists++) {
+        uint32_t pair[2] = { 0 };
+        if (lists == 4096) {
+            qemu_log_mask(LOG_GUEST_ERROR, "gdma: endless list at %08x\n", list);
+            return;
+        }
+        for (unsigned i = 0; i < 64 && pair[0] != C5_GDMA_LIST / 4; i++) {
+            cpu_physical_memory_read(list + 8 * i, pair, 8);
+            pair[0] = le32_to_cpu(pair[0]);
+            if (pair[0] < ARRAY_SIZE(c->regs)) {
+                r[pair[0]] = le32_to_cpu(pair[1]);
+            }
+        }
+        if (pair[0] != C5_GDMA_LIST / 4) {
+            qemu_log_mask(LOG_GUEST_ERROR, "gdma: list at %08x has no end\n", list);
+            return;
+        }
+        list = r[C5_GDMA_LIST / 4];
+        c5_gdma_copy(r);
+        r[0x13] = 0;                                   /* elements left (read by 0x800b132c) */
+    }
+    if (r[0x16] & 1) {
+        c5_set_irq(c->irq, 1);
+    }
+}
+
+/* Handles a write when the address is a channel's; the interrupt goes away with the driver's write of 3 to +4. */
+static bool c5_gdma_write(hwaddr addr, uint32_t value)
+{
+    for (int i = 0; i < ARRAY_SIZE(c5_gdma); i++) {
+        C5Gdma *c = &c5_gdma[i];
+        if (addr < c->base || addr >= c->base + 0x100) {
+            continue;
+        }
+        hwaddr reg = addr - c->base;
+        c->regs[reg / 4] = value;
+        if (reg == 4) {
+            c5_set_irq(c->irq, 0);
+        } else if (reg == C5_GDMA_LIST && value) {
+            c5_gdma_run(c, value);
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool c5_gdma_read(hwaddr addr, uint32_t *value)
+{
+    for (int i = 0; i < ARRAY_SIZE(c5_gdma); i++) {
+        if (addr >= c5_gdma[i].base && addr < c5_gdma[i].base + 0x100) {
+            hwaddr reg = addr - c5_gdma[i].base;
+            *value = reg == 0x80 ? 0 : c5_gdma[i].regs[reg / 4];      /* 0x80: busy */
+            return true;
+        }
+    }
+    return false;
+}
+
 /* What the panel shows: the graphics layer of the last frame sent (the video layers are not drawn yet). */
 static void c5_dss_draw(void)
 {
@@ -889,12 +1326,21 @@ static bool c5_image_valid(uint32_t image)
 static void c5_secure_call(uint32_t command)
 {
     static const uint8_t application[12] = { 0xab, 0x0f, 0xbd, 0x96, 0xaf, 0x2a, 0xc2, 0x71, 0xd2, 0x62, 0x64, 0xaf };
-    uint8_t id[16], arguments[8];
+    uint8_t id[16], arguments[12];
     cpu_physical_memory_read(command, id, sizeof(id));
     cpu_physical_memory_read(c5_secure_arguments, arguments, sizeof(arguments));
     uint32_t image = ldl_le_p(arguments + 4);
     c5_secure_result = -1;
     if (!memcmp(id, application, sizeof(application)) && id[14] == 0x14 && c5_image_valid(image)) {
+        c5_secure_result = 1;
+    }
+    /* The hardware random number generator: fill the buffer (physical address, length) (cellular software and E52 alike). */
+    uint32_t length = ldl_le_p(arguments + 8);
+    if (!memcmp(id, application, sizeof(application)) && id[14] == 0x0a && length <= 0x1000 && image >= C5_SDRAM_BASE &&
+        image - C5_SDRAM_BASE < current_machine->ram_size - length) {
+        uint8_t random[0x1000];
+        qemu_guest_getrandom_nofail(random, length);
+        cpu_physical_memory_write(image, random, length);
         c5_secure_result = 1;
     }
     qemu_log_mask(LOG_UNIMP, "secure: %08x %08x %08x %08x (0x%08x) -> %d\n", ldl_be_p(id), ldl_be_p(id + 4), ldl_be_p(id + 8),
@@ -919,11 +1365,13 @@ static uint64_t c5_window_read(void *opaque, hwaddr offset, unsigned size)
         return got;
     }
     uint32_t dss;
-    if (c5_dss_access(addr & ~3, false, &dss)) {
+    if (c5_dss_access(addr & ~3, false, &dss) || c5_gdma_read(addr & ~3, &dss)) {
         return extract32(dss, (offset & 3) * 8, size * 8);
     }
     uint32_t word = c5_status(addr & ~3, w->regs[offset >> 2]);
     c5_i2c_access(addr & ~3, false, &word, 0);
+    c5_gpio_access(addr & ~3, false, &word);
+    c5_line_read(addr & ~3, w->base == 0x20000000 ? w->regs[0x33804 >> 2] : 0, &word);
     if (!w->seen[offset >> 2]) {
         w->seen[offset >> 2] = 1;
         qemu_log_mask(LOG_UNIMP, "%s: read  0x%08" HWADDR_PRIx " -> 0x%08x\n", w->name, addr, word);
@@ -956,7 +1404,7 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_vrfb[(addr - 0x08000180) >> 4][(addr >> 2) & 3] = value;
     }
     uint32_t dss = value;
-    if (c5_dss_access(addr & ~3, true, &dss)) {
+    if (c5_dss_access(addr & ~3, true, &dss) || c5_gdma_write(addr & ~3, value)) {
         return;
     }
     if (addr == C5_INTC_BASE + C5_SECURE) {
@@ -985,7 +1433,12 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_intc.lock = value;
         c5_intc_update();
     } else if (addr == 0x20040284) {
-        c5_swi_set(c5_swi | value);
+        c5_swi_set((c5_swi | value) & ~(1 << 2));      /* 2, "message taken", needs no more than another try */
+        if (value & 0x15) {
+            c5_dsp_kick();
+        }
+    } else if (addr == 0x20033118 && (value & 1)) {
+        c5_swi_set(c5_swi | 1 << 5);                   /* the last step of starting the DSP (0xc63c8eca) */
     } else if (addr == 0x20040288) {
         c5_swi_set(c5_swi & ~value);
     } else if (addr >= C5_TIMER_BASE + 0x20 && addr < C5_TIMER_BASE + 0x20 + 4 * C5_NTIMER) {
@@ -1004,6 +1457,8 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     uint32_t i2c = value;
     c5_i2c_access(addr & ~3, true, &i2c, slave);
     value = i2c;
+    uint32_t gpio = value;
+    c5_gpio_access(addr & ~3, true, &gpio);
     if (addr == 0x200336a0) {
         if (value & 0x40000) {
             c5_set_irq(0x114, false);
@@ -1353,6 +1808,7 @@ static void nokia_c5_init(MachineState *machine)
     for (int n = 0; n < C5_NTIMER; n++) {
         c5_timer[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_timer_expire, (void *)(intptr_t)n);
     }
+    c5_dsp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_dsp_step, NULL);
     static MemoryRegion hole;
     memory_region_init_io(&hole, NULL, &c5_hole_ops, NULL, "c5.hole", C5_SDRAM_BASE);
     memory_region_add_subregion_overlap(sysmem, 0, &hole, -1);
@@ -1437,6 +1893,8 @@ static void nokia_c5_init(MachineState *machine)
         error_report("nokia-c5: cannot load the ROM %s", machine->kernel_filename);
         exit(1);
     }
+
+    c5_keypad_init(machine->kernel_filename);
 
     /* The loader stub: L2 Aux Control and enable, MVBAR (the monitor below), r2 = record list, r0 = r1 = r3 = 0, then the ROM. */
     static uint8_t stub[0x44];
