@@ -1113,7 +1113,7 @@ static struct {
     MemoryRegion mr;
     uint8_t ram[0x1400], spare[0xa0];
     uint16_t regs[0x1000];
-    bool unlocked[C5_NAND_BLOCKS];
+    uint8_t lock[C5_NAND_BLOCKS];   /* as register F24E: 4 unlocked, 2 locked, 1 locked until reset */
     bool cache;                 /* a cache read is running: the next page to hand over */
     uint16_t cache_block, cache_address, cache_bsa;
 } c5_nand;
@@ -1142,7 +1142,7 @@ static void c5_nand_reset(void)
     NREG(0xf221) = setup ? setup : 0x40c0;
     NREG(0xf241) = 0x8080;     /* interrupt: reset done */
     NREG(0xf24e) = 0x0002;     /* locked */
-    memset(c5_nand.unlocked, 0, sizeof(c5_nand.unlocked));
+    memset(c5_nand.lock, 2, sizeof(c5_nand.lock));
     c5_nand.cache = false;
 }
 
@@ -1197,7 +1197,7 @@ static void c5_nand_command(uint16_t command)
                 data[2048 + 16 * from + j] &= oob[j];
             }
         }
-        if (write && (failed = !c5_nand.unlocked[block])) {
+        if (write && (failed = c5_nand.lock[block] != 4)) {
             NREG(0xf240) = 0x4400;                        /* locked, error */
         } else if (write) {
             c5_nand_page(block, page, data, true);
@@ -1208,7 +1208,7 @@ static void c5_nand_command(uint16_t command)
     case 0x7d: case 0x7f:                                 /* 2X program: data RAM 0 to this block, 1 to the next (the other plane) */
         for (int plane = 0; plane < 2; plane++) {
             int at = (block & ~1) + plane;
-            if (!c5_nand.unlocked[at]) {
+            if (c5_nand.lock[at] != 4) {
                 NREG(0xf240) = 0x4400;
                 failed = true;
                 continue;
@@ -1225,7 +1225,7 @@ static void c5_nand_command(uint16_t command)
         done |= 0x40;
         break;
     case 0x94: case 0x95:                                 /* erase */
-        if (!c5_nand.unlocked[block]) {
+        if (c5_nand.lock[block] != 4) {
             NREG(0xf240) = 0x4400;
             failed = true;
         } else {
@@ -1241,7 +1241,9 @@ static void c5_nand_command(uint16_t command)
         break;
     case 0x23: case 0x27: case 0x2a: case 0x2c:           /* unlock, unlock all, lock, lock tight */
         for (int i = command == 0x27 ? 0 : NREG(0xf24c); i < C5_NAND_BLOCKS && (command == 0x27 || i <= NREG(0xf24d) || i == NREG(0xf24c)); i++) {
-            c5_nand.unlocked[i] = command == 0x23 || command == 0x27;
+            if (c5_nand.lock[i] != 1) {
+                c5_nand.lock[i] = command == 0x2a ? 2 : command == 0x2c ? 1 : 4;
+            }
         }
         break;
     case 0xf0: case 0xf3:
@@ -1265,7 +1267,7 @@ static uint64_t c5_nand_read(void *opaque, hwaddr addr, unsigned size)
         return ldn_le_p(c5_nand.spare + addr - 0x10000, size);
     } else if (addr >= 0x1e000) {
         if (addr == 2 * 0xf24e) {                         /* write protection of the block in start address 1 */
-            return c5_nand.unlocked[NREG(0xf100) & (C5_NAND_BLOCKS - 1)] ? 4 : 2;
+            return c5_nand.lock[NREG(0xf100) & (C5_NAND_BLOCKS - 1)];
         }
         return ldn_le_p((uint8_t *)c5_nand.regs + addr - 0x1e000, size);
     }

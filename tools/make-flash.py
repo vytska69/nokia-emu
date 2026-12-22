@@ -58,9 +58,10 @@ def format_translation(main, spare, partition):
         at = block * BLOCK
         main[at:at + 1024] = head
         at = block * SECTORS * 16
-        spare[at + 2:at + 6] = b'\0\0\0\xf0'
-        spare[at + 16 + 5:at + 16 + 7] = b'\xf0\0'
-        spare[at + 16 + 14] = 0
+        spare[at + 2:at + 5] = bytes(3)                     # erase count
+        spare[at + 16 + 6] = spare[at + 16 + 14] = 0
+        for sector in (0, 2, 3):
+            spare[at + 16 * sector + 14] = 0xf0
 
 
 def block_manager(main, spare, parts):
