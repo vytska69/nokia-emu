@@ -23,6 +23,8 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "hw/boards.h"
+#include "hw/qdev-core.h"
+#include "hw/sysbus.h"
 #include "hw/loader.h"
 #include "hw/misc/unimp.h"
 #include "exec/address-spaces.h"
@@ -37,8 +39,11 @@
  * linear iRomBase 0x80000000. So the image is loaded into SDRAM and entered at its physical address with the MMU off.
  */
 #define C5_ROM_PHYS     (C5_SDRAM_BASE + 1 * MiB)
-#define C5_ROM_SIZE     0x03000000   /* iRomSize 0x2f00000, rounded up */
+#define C5_ROM_SIZE     0x04000000   /* iRomSize: C5 0x2f00000, E52 0x3300000 */
 #define C5_STUB_BASE    0x00000000
+#define C5_L2CC_BASE    0x20500000
+/* 8 ways of 32 KiB = 256 KiB: an assumption (the RAPU's L2 size is not documented); the kernel only needs a valid geometry. */
+#define C5_L2_AUX       ((8 << 13) | (2 << 17))
 #define C5_RECORDS      (C5_SRAM_BASE + 0x8100)
 #define C5_TOC          (C5_SRAM_BASE + 0x8200)   /* record 0xa: the loader's image table of contents */
 
@@ -70,8 +75,17 @@ static void c5_put32(uint8_t *at, uint32_t value)
 static void nokia_c5_init(MachineState *machine)
 {
     MemoryRegion *sysmem = get_system_memory();
-    ARMCPU *cpu = ARM_CPU(cpu_create(machine->cpu_type));
-    (void)cpu;
+    ARMCPU *cpu = ARM_CPU(object_new(machine->cpu_type));
+
+    /*
+     * Cache Type Register. QEMU's arm1136 gives 0x1dd20d2, whose cache type field (bits 28:25) is 0; the Symbian kernel
+     * (Cache::Init, 0x8006af50) accepts only 6 or 0xe there and faults "CacheFault 120" otherwise. A real ARM1136 reports a
+     * write-back, register-7-clean cache (0xe) with separate I/D caches. 0x1d192992 is that with 32 KiB 4-way caches of
+     * 32-byte lines, the value QEMU uses for its other ARM11 cores. The C5's exact cache sizes are not confirmed.
+     */
+    cpu->ctr = 0x1d192992;
+    qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+    object_unref(OBJECT(cpu));
 
     memory_region_add_subregion(sysmem, C5_SDRAM_BASE, machine->ram);
 
@@ -85,12 +99,21 @@ static void nokia_c5_init(MachineState *machine)
         create_unimplemented_device(c5_windows[i].name, c5_windows[i].base, c5_windows[i].size);
     }
 
+    /*
+     * L2 cache controller (ARM L220 register layout) at 0x20500000. The bootstrap (0x80001aac) stores its address in the
+     * super page only when Control (0x100) reads 1, i.e. when the loader already enabled it, and the kernel (0x8006b544)
+     * sizes the cache from Aux Control (0x104): bits 16:13 associativity, 19:17 way size. The loader stub below sets both.
+     */
+    DeviceState *l2 = qdev_new("l2x0");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(l2), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(l2), 0, C5_L2CC_BASE, 1);
+
     if (!machine->kernel_filename) {
         error_report("nokia-c5: give the core ROM with -kernel (scripts/run-c5.sh makes it from the firmware)");
         exit(1);
     }
     if (machine->ram_size < C5_ROM_SIZE + 32 * MiB) {
-        error_report("nokia-c5: -m must leave room for the 48 MiB core ROM");
+        error_report("nokia-c5: -m must leave room for the 64 MiB core ROM");
         exit(1);
     }
     if (load_image_targphys(machine->kernel_filename, C5_ROM_PHYS, C5_ROM_SIZE) < 0) {
@@ -98,16 +121,23 @@ static void nokia_c5_init(MachineState *machine)
         exit(1);
     }
 
-    /* The loader stub: r2 = record list, r0 = r1 = r3 = 0, then the ROM's restart vector. */
-    static uint8_t stub[0x1c];
+    /* The loader stub: L2 Aux Control and enable, r2 = record list, r0 = r1 = r3 = 0, then the ROM's restart vector. */
+    static uint8_t stub[0x40];
     static const uint32_t code[] = {
-        0xe59f200c,   /* ldr r2, [pc, #12]  -> 0x14 */
-        0xe3a00000,   /* mov r0, #0 */
-        0xe3a01000,   /* mov r1, #0 */
-        0xe3a03000,   /* mov r3, #0 */
-        0xe59ff000,   /* ldr pc, [pc, #0]   -> 0x18 */
-        C5_RECORDS,
-        C5_ROM_PHYS,
+        0xe59f0020,   /* 00 ldr r0, [pc, #0x20] -> 0x28 L2CC base */
+        0xe59f1020,   /* 04 ldr r1, [pc, #0x20] -> 0x2c aux value */
+        0xe5801104,   /* 08 str r1, [r0, #0x104] */
+        0xe3a01001,   /* 0c mov r1, #1 */
+        0xe5801100,   /* 10 str r1, [r0, #0x100] */
+        0xe59f2014,   /* 14 ldr r2, [pc, #0x14] -> 0x30 records */
+        0xe3a00000,   /* 18 mov r0, #0 */
+        0xe3a01000,   /* 1c mov r1, #0 */
+        0xe3a03000,   /* 20 mov r3, #0 */
+        0xe59ff008,   /* 24 ldr pc, [pc, #8]    -> 0x34 ROM */
+        C5_L2CC_BASE, /* 28 */
+        C5_L2_AUX,    /* 2c */
+        C5_RECORDS,   /* 30 */
+        C5_ROM_PHYS,  /* 34 */
     };
     for (size_t i = 0; i < ARRAY_SIZE(code); i++) {
         c5_put32(stub + 4 * i, code[i]);

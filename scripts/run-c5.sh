@@ -8,7 +8,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 FW=${1:?firmware directory}; shift || true
 QEMU=${QEMU:-$HERE/../qemu-src/build/qemu-system-arm}
-OUT=$HERE/build/c5
+OUT=$HERE/build/$(basename "$(cd "$FW" && pwd)")
 mkdir -p "$OUT"
 if [ ! -f "$OUT/rom.bin" ]; then
   CORE=$(ls "$FW"/*core.fpsx | head -1)

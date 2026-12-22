@@ -19,6 +19,7 @@ config NOKIA_C5
     default y
     depends on TCG && ARM
     select UNIMP
+    select PL310
 K
 cd "$QEMU"
 [ -f build/build.ninja ] || ./configure --target-list=arm-softmmu --disable-docs --disable-werror --enable-sdl
