@@ -191,11 +191,14 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
         return 0x6e;
     }
     /*
-     * Free-running counter at 0x2003334c that wraps at 0x494 (cellular software delay loop 0xc63d6cae). Its rate is not
-     * known; one count per microsecond is assumed.
+     * Cellular timer at 0x20033340: +0x0c counts and wraps at 0x494 (delay loop 0xc63d6cae), +0x10 counts the wraps (the
+     * cellular software waits for it to move, 0xc63eabb8). Its rate is not known; one count per microsecond is assumed.
      */
     if (addr == 0x2003334c) {
         return (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000) % 0x494;
+    }
+    if (addr == 0x20033350) {
+        return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000 / 0x494;
     }
     switch (addr) {
     /*
