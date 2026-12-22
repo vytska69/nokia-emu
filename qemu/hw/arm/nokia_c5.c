@@ -101,6 +101,7 @@ static struct {
     qemu_irq cpu_irq;
     uint8_t enabled[C5_NIRQ];
     uint8_t level[C5_NIRQ];
+    uint8_t named[C5_NIRQ];   /* already logged */
     uint32_t lock;
 } c5_intc;
 
@@ -127,6 +128,10 @@ static void c5_set_irq(int n, int level)
 
 static void c5_intc_enable(uint32_t n, bool on)
 {
+    if (on && n < C5_NIRQ && !c5_intc.named[n]) {
+        c5_intc.named[n] = 1;
+        qemu_log_mask(LOG_UNIMP, "intc: source 0x%x enabled for the first time\n", n);
+    }
     if (n == 0xffffffff) {
         memset(c5_intc.enabled, on, sizeof(c5_intc.enabled));
     } else if (n < C5_NIRQ) {
@@ -137,7 +142,8 @@ static void c5_intc_enable(uint32_t n, bool on)
 
 /*
  * Software interrupts (karap.dll 0x8009a788 raise, 0x8009a7b4 clear, 0x8009a7e0 pending): 0x20040284 sets and 0x20040288 clears
- * bits of 0x20040280. Bits 12 and 13 are interrupts 0x1e and 0x1f. sisa_wrapper.dll runs every call into the cellular software
+ * bits of 0x20040280. Bits 12..15 are interrupts 0x1e..0x21: 0x1e and 0x1f in karap.dll, 0x20 and 0x21 are the cellular
+ * software's delayed message and function queues (fiqueue.c, 0xc63bb3f0 / 0xc63bb460). sisa_wrapper.dll runs every call into the cellular software
  * from the handler of 0x1e (0x80102550).
  */
 static uint32_t c5_swi;
@@ -145,39 +151,60 @@ static uint32_t c5_swi;
 static void c5_swi_set(uint32_t value)
 {
     c5_swi = value;
-    c5_set_irq(0x1e, (c5_swi >> 12) & 1);
-    c5_set_irq(0x1f, (c5_swi >> 13) & 1);
+    for (int bit = 12; bit < 16; bit++) {
+        c5_set_irq(0x12 + bit, (c5_swi >> bit) & 1);
+    }
 }
 
 /*
- * Kernel tick timer at 0x20040180 (karap.dll): the variant writes 0x1e00 to +0x24 at start (0x8009c2d4) and its IRQ 0x23
- * handler (0x8009b778) waits for +0x44 to read 0 and writes 0x1e00 there again. A count of 0x1e00 = 7680 is one millisecond
- * at 7.68 MHz (2 x the 3.84 Mchip/s WCDMA rate of a 38.4 MHz reference), which is assumed here: write N to either register,
- * it counts down, raises IRQ 0x23 at 0 and reads 0 until it is written again.
+ * Timers at 0x20040180. Timer n counts down at +0x20 + 4 n and goes on below zero; writing +0x40 + 4 n adds to the count (the
+ * register reads 0 once it has been added) and its interrupt 0x22 + n is asserted while the count is not positive. That is
+ * how both users treat them:
+ *   timer 1, IRQ 0x23: the kernel tick. karap.dll starts it with 0x1e00 (0x8009c2d4) and its handler (0x8009b778) adds 0x1e00
+ *   timer 2, IRQ 0x24: the cellular software's hal_timer.c (0xc63d60cc), which reads the count as signed and uses
+ *                      us * 384 / 40 counts, so it runs at 9.6 MHz = 38.4 MHz / 4
+ * The kernel tick is 1 ms if timer 1 runs at 38.4 MHz / 5 = 7.68 MHz, which is assumed (0x20040188 is set to 4).
  */
-#define C5_TICK_IRQ     0x23
-#define C5_TICK_HZ      7680000
+#define C5_TIMER_BASE   0x20040180
+#define C5_NTIMER       4
 static struct {
     QEMUTimer *timer;
-    int64_t deadline;
-} c5_tick;
+    int64_t zero;             /* when the count is 0, ns */
+    bool started;
+} c5_timer[C5_NTIMER];
 
-static void c5_tick_expire(void *opaque)
+static uint32_t c5_timer_hz(int n)
 {
-    c5_set_irq(C5_TICK_IRQ, 1);
+    return n == 1 ? 7680000 : 9600000;
 }
 
-static void c5_tick_start(uint32_t count)
+static int32_t c5_timer_count(int n)
 {
-    c5_set_irq(C5_TICK_IRQ, 0);
-    c5_tick.deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + muldiv64(count, NANOSECONDS_PER_SECOND, C5_TICK_HZ);
-    timer_mod(c5_tick.timer, c5_tick.deadline);
+    int64_t left = c5_timer[n].zero - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (!c5_timer[n].started) {
+        return 0;
+    }
+    return left >= 0 ? (int32_t)muldiv64(left, c5_timer_hz(n), NANOSECONDS_PER_SECOND)
+                     : -(int32_t)muldiv64(-left, c5_timer_hz(n), NANOSECONDS_PER_SECOND);
 }
 
-static uint32_t c5_tick_remaining(void)
+static void c5_timer_expire(void *opaque)
 {
-    int64_t left = c5_tick.deadline - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    return left <= 0 ? 0 : muldiv64(left, C5_TICK_HZ, NANOSECONDS_PER_SECOND);
+    c5_set_irq(0x22 + (int)(intptr_t)opaque, 1);
+}
+
+static void c5_timer_write(int n, int32_t value, bool add)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t ns = (int64_t)value * NANOSECONDS_PER_SECOND / c5_timer_hz(n);
+    c5_timer[n].zero = (add && c5_timer[n].started ? c5_timer[n].zero : now) + ns;
+    c5_timer[n].started = true;
+    c5_set_irq(0x22 + n, c5_timer[n].zero <= now);
+    if (c5_timer[n].zero > now) {
+        timer_mod(c5_timer[n].timer, c5_timer[n].zero);
+    } else {
+        timer_del(c5_timer[n].timer);
+    }
 }
 
 /*
@@ -207,8 +234,11 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     if (addr == C5_INTC_BASE + 0x48 || (addr >= 0x20033400 && addr < 0x20033540 && (addr & 0x3f) == 0x3c)) {
         return 0xffffffff;
     }
-    if (addr == 0x200401a4 || addr == 0x200401c4) {
-        return c5_tick_remaining();
+    if (addr >= C5_TIMER_BASE + 0x20 && addr < C5_TIMER_BASE + 0x20 + 4 * C5_NTIMER) {
+        return c5_timer_count((addr - C5_TIMER_BASE - 0x20) >> 2);
+    }
+    if (addr >= C5_TIMER_BASE + 0x40 && addr < C5_TIMER_BASE + 0x40 + 4 * C5_NTIMER) {
+        return 0;
     }
     /*
      * DMA controller channels at 0x20040780 + n * 0x400 (dma.dll, base pointer 0xc80045b8): writing 2 to +0x480 must read
@@ -271,24 +301,100 @@ static void c5_xti(hwaddr addr, uint8_t byte)
 }
 
 /*
+ * TI bq24150 USB charger (datasheet SLUS824), I2C address 0x6b. The cellular software's driver em_hal_cha_usb_bq24150 reads
+ * it on the bus at 0x20032500 and accepts vendor 2 with part 0 or 1 and revision 1..3 (0xc63332d0). It also has a driver for
+ * the bq24156; which of the two the C5 has, and its revision, are not known: part 0 revision 3 is assumed. The registers
+ * start at the datasheet's reset values with no USB power, and the register address goes up after each byte.
+ */
+static struct {
+    uint8_t reg[5], pointer;
+} c5_charger = { .reg = { 0x40, 0x30, 0x0a, 0x43, 0x89 } };
+
+static bool c5_slave_present(int bus, uint32_t slave)
+{
+    return bus == 2 && slave == 0x6b;
+}
+
+static void c5_slave_write(uint8_t value, bool first)
+{
+    uint8_t n = c5_charger.pointer;
+    if (first) {
+        c5_charger.pointer = value;
+        return;
+    }
+    if (n == 0) {
+        c5_charger.reg[0] = (c5_charger.reg[0] & ~0x40) | (value & 0x40);   /* EN_STAT; bit 7 resets the timer */
+    } else if (n == 4) {
+        c5_charger.reg[4] = value | 0x80;                                   /* bit 7 is reset and reads 1 */
+        if (value & 0x80) {
+            c5_charger.reg[1] = 0x30;
+            c5_charger.reg[2] = 0x0a;
+            c5_charger.reg[4] = 0x89;
+        }
+    } else if (n < 3) {
+        c5_charger.reg[n] = value;
+    }
+    c5_charger.pointer++;
+}
+
+static uint8_t c5_slave_read(void)
+{
+    uint8_t n = c5_charger.pointer++;
+    return n < ARRAY_SIZE(c5_charger.reg) ? c5_charger.reg[n] : 0;
+}
+
+/*
  * The three I2C controllers are TI's OMAP3 HS-I2C block (OMAP34xx TRM chapter 18; Linux i2c-omap.c), found from the register
- * use in i2c0.dll and in the cellular software (hal_i2c_hsi2c.c 0xc63e799c, interrupts in 0xc63e9022):
- *   +0x04 IE, +0x08 STAT (write 1 to clear), +0x10 SYSS (bit 0 reset done), +0x18 CNT, +0x1c DATA, +0x20 SYSC (bit 1 reset),
- *   +0x24 CON (bit 0 start, 1 stop, 9 transmit, 10 master, 15 enable), +0x2c slave address, +0x40 BUFSTAT.
- * No slave is modelled yet: every start is answered with "no acknowledge", as on an empty bus.
+ * use in i2c0.dll and in the cellular software (hal_i2c_hsi2c.c 0xc63e799c, interrupts in 0xc63e8ada and 0xc63e8c2e):
+ *   +0x04 IE, +0x08 STAT (write 1 to clear), +0x10 SYSS (bit 0 reset done), +0x14 BUF (bits 5:0 transmit and 13:8 receive
+ *   threshold - 1), +0x18 CNT, +0x1c DATA, +0x20 SYSC (bit 1 reset), +0x24 CON (bit 0 start, 1 stop, 9 transmit, 10 master,
+ *   15 enable), +0x2c slave address, +0x40 BUFSTAT (bits 5:0 bytes still to write, 13:8 bytes to read).
+ * Bytes move at once. XRDY and RRDY come back after they are cleared for as long as a whole threshold of bytes is left. XDR
+ * and RDR are set once, when less than that is left: the software clears RDR before it reads the bytes. A start to an
+ * absent slave is answered with "no acknowledge", for a transmission after the first bytes are in the FIFO: the controller asks
+ * for them while it sends the address, and the software counts them for its retry (0xc63e87ca).
  */
 #define C5_I2C_STAT_NACK  (1 << 1)
 #define C5_I2C_STAT_ARDY  (1 << 2)
+#define C5_I2C_STAT_RRDY  (1 << 3)
+#define C5_I2C_STAT_XRDY  (1 << 4)
 #define C5_I2C_STAT_BF    (1 << 8)
+#define C5_I2C_STAT_RDR   (1 << 13)
+#define C5_I2C_STAT_XDR   (1 << 14)
 static struct {
     hwaddr base;
     int irq;
-    uint32_t ie, stat;
+    uint32_t ie, stat, buf, cnt, left;
+    bool active, transmit, first, stop, drained, absent;
 } c5_i2c[] = {
     { 0x20032200, 0x96 },   /* i2c0.dll 0x800b32f0 */
     { 0x20032300, 0x99 },
     { 0x20032500, 0xd3 },
 };
+
+static void c5_i2c_update(int i)
+{
+    if (c5_i2c[i].active && c5_i2c[i].absent &&
+        (!c5_i2c[i].transmit || !c5_i2c[i].left ||
+         c5_i2c[i].cnt - c5_i2c[i].left > extract32(c5_i2c[i].buf, 0, 6))) {
+        c5_i2c[i].active = false;
+        c5_i2c[i].stat &= ~(C5_I2C_STAT_XRDY | C5_I2C_STAT_XDR);
+        c5_i2c[i].stat |= C5_I2C_STAT_NACK | C5_I2C_STAT_ARDY;
+    } else if (c5_i2c[i].active && c5_i2c[i].left) {
+        uint32_t threshold = extract32(c5_i2c[i].buf, c5_i2c[i].transmit ? 0 : 8, 6) + 1;
+        if (c5_i2c[i].left >= threshold) {
+            c5_i2c[i].stat |= c5_i2c[i].transmit ? C5_I2C_STAT_XRDY : C5_I2C_STAT_RRDY;
+        } else if (!c5_i2c[i].drained) {
+            c5_i2c[i].drained = true;
+            c5_i2c[i].stat |= c5_i2c[i].transmit ? C5_I2C_STAT_XDR : C5_I2C_STAT_RDR;
+        }
+    } else if (c5_i2c[i].active) {
+        c5_i2c[i].active = false;
+        c5_i2c[i].stat &= ~(C5_I2C_STAT_XRDY | C5_I2C_STAT_RRDY | C5_I2C_STAT_XDR | C5_I2C_STAT_RDR);
+        c5_i2c[i].stat |= C5_I2C_STAT_ARDY | (c5_i2c[i].stop ? C5_I2C_STAT_BF : 0);
+    }
+    c5_set_irq(c5_i2c[i].irq, (c5_i2c[i].stat & c5_i2c[i].ie) != 0);
+}
 
 /* Returns true when the register is handled here; the others keep their value in the window. */
 static bool c5_i2c_access(hwaddr addr, bool write, uint32_t *value, uint32_t slave)
@@ -313,29 +419,69 @@ static bool c5_i2c_access(hwaddr addr, bool write, uint32_t *value, uint32_t sla
         case 0x10:
             *value = 1;
             break;
+        case 0x14:
+            if (write) {
+                c5_i2c[i].buf = *value & ~0x4040;   /* the FIFO clear bits read 0 */
+            }
+            *value = c5_i2c[i].buf;
+            break;
+        case 0x18:
+            if (write) {
+                c5_i2c[i].cnt = *value & 0xffff;
+            }
+            return false;
+        case 0x1c:
+            if (!c5_i2c[i].active || !c5_i2c[i].left || c5_i2c[i].transmit != write) {
+                return false;
+            }
+            if (write) {
+                qemu_log_mask(LOG_UNIMP, "i2c%d: -> %02x\n", i, *value & 0xff);
+                if (!c5_i2c[i].absent) {
+                    c5_slave_write(*value, c5_i2c[i].first);
+                }
+                c5_i2c[i].first = false;
+            } else {
+                *value = c5_slave_read();
+                qemu_log_mask(LOG_UNIMP, "i2c%d: <- %02x\n", i, *value);
+            }
+            c5_i2c[i].left--;
+            break;
         case 0x20:
             if (write && (*value & 2)) {
                 c5_i2c[i].ie = c5_i2c[i].stat = 0;
+                c5_i2c[i].active = false;
             }
             return false;
         case 0x24:
-            if (write && (*value & 0x8001) == 0x8001) {
-                qemu_log_mask(LOG_UNIMP, "i2c%d: start %s slave 0x%02x: no such device\n", i,
-                              *value & (1 << 9) ? "write" : "read ", slave);
-                c5_i2c[i].stat |= C5_I2C_STAT_NACK | C5_I2C_STAT_ARDY;
-                *value &= ~3;
-            } else if (write && (*value & 0x8002) == 0x8002) {
+            if (write && !(*value & 0x8000)) {
+                c5_i2c[i].active = false;
+                c5_i2c[i].stat = 0;
+            } else if (write && (*value & 1)) {
+                bool present = c5_slave_present(i, slave);
+                qemu_log_mask(LOG_UNIMP, "i2c%d: start %s slave 0x%02x, %u bytes%s\n", i,
+                              *value & (1 << 9) ? "write" : "read ", slave, c5_i2c[i].cnt,
+                              present ? "" : ": no such device");
+                c5_i2c[i].absent = !present;
+                c5_i2c[i].active = c5_i2c[i].first = true;
+                c5_i2c[i].drained = false;
+                c5_i2c[i].transmit = (*value >> 9) & 1;
+                c5_i2c[i].stop = (*value >> 1) & 1;
+                c5_i2c[i].left = c5_i2c[i].cnt;
+            } else if (write && (*value & 2)) {
                 c5_i2c[i].stat |= C5_I2C_STAT_BF;
-                *value &= ~2;
             } else {
                 return false;
             }
-            c5_set_irq(c5_i2c[i].irq, (c5_i2c[i].stat & c5_i2c[i].ie) != 0);
+            *value &= ~3;
+            c5_i2c_update(i);
             return false;
+        case 0x40:
+            *value = c5_i2c[i].active ? MIN(c5_i2c[i].left, 63) << (c5_i2c[i].transmit ? 0 : 8) : 0;
+            break;
         default:
             return false;
         }
-        c5_set_irq(c5_i2c[i].irq, (c5_i2c[i].stat & c5_i2c[i].ie) != 0);
+        c5_i2c_update(i);
         return true;
     }
     return false;
@@ -429,8 +575,10 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_swi_set(c5_swi | value);
     } else if (addr == 0x20040288) {
         c5_swi_set(c5_swi & ~value);
-    } else if (addr == 0x200401a4 || addr == 0x200401c4) {
-        c5_tick_start(value);
+    } else if (addr >= C5_TIMER_BASE + 0x20 && addr < C5_TIMER_BASE + 0x20 + 4 * C5_NTIMER) {
+        c5_timer_write((addr - C5_TIMER_BASE - 0x20) >> 2, value, false);
+    } else if (addr >= C5_TIMER_BASE + 0x40 && addr < C5_TIMER_BASE + 0x40 + 4 * C5_NTIMER) {
+        c5_timer_write((addr - C5_TIMER_BASE - 0x40) >> 2, value, true);
     } else if (addr >= C5_SEM_BASE && addr < C5_SEM_BASE + 4 * C5_NSEM) {
         c5_sem_taken[(addr - C5_SEM_BASE) >> 2] = false;
     }
@@ -489,7 +637,9 @@ static void nokia_c5_init(MachineState *machine)
     cpu->ctr = 0x1d192992;
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
     c5_intc.cpu_irq = qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ);
-    c5_tick.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_tick_expire, NULL);
+    for (int n = 0; n < C5_NTIMER; n++) {
+        c5_timer[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_timer_expire, (void *)(intptr_t)n);
+    }
     object_unref(OBJECT(cpu));
 
     memory_region_add_subregion(sysmem, C5_SDRAM_BASE, machine->ram);
