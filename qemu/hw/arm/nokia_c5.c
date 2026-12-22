@@ -281,6 +281,9 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     if (addr == 0x20024034 || addr == 0x2002434c || addr == C5_SHAM_BASE + 0x64) {
         return 1;                      /* DES, AES, SHA reset done */
     }
+    if (addr == 0x20032868) {
+        return 1;                      /* OMAP2 MMC controller (memory card), SYSS: reset done (epbusmv.dll 0x8013a490) */
+    }
     switch (addr) {
     /*
      * ASIC version: write 0xa to 0x20030300, read the version (bootstrap 0x80001a44; major 19:16, minor 15:12, eco 11:8). The
