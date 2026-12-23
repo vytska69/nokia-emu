@@ -84,6 +84,7 @@ public final class PhoneSetup {
         static let codeFactory = ["Code Factory"]
         static let configure = ["Konfigūruoti Mobile Speak", "Configure Mobile Speak"]
         static let start = ["Paleisti Mobile Speak", "Start Mobile Speak"]
+        static let stop = ["Sustabdyti Mobile Speak", "Stop Mobile Speak"]
         static let inUse = [", Įjun", ", On", ", Enabled", ", Active"]
         static let setProfile = ["Nustatyti aplinką", "Customize profile"]
         static let voice = ["Balsas", "Voice"]
@@ -116,6 +117,7 @@ public final class PhoneSetup {
         // It has to go on speaking outside its own settings, too, before the user is told so.
         try openMenu()
         hands.pause(5 * hands.pace)
+        if !speaks() { try restartReader() }
         guard speaks() else {
             throw fail("„Mobile Speak“ įdiegtas, bet nutilo. Gali padėti telefono išjungimas ir įjungimas arba reikėti licencijos.",
                        "Mobile Speak is installed but fell silent. Turning the phone off and on may help, or it needs a licence.", hands.still())
@@ -161,6 +163,33 @@ public final class PhoneSetup {
         throw fail("„Mobile Speak“ įdiegtas, bet nekalba. Gali reikėti licencijos.", "Mobile Speak is installed but does not speak. It may need a licence.", hands.still())
     }
 
+    /// On the E52 Mobile Speak has fallen silent after its settings were left. Stop it and start it again with its own two entries. Mobile
+    /// Magnifier has the same two, and the names are cut off: Mobile Speak is the first one to stop and the last one to start.
+    func restartReader() throws {
+        trace("silent: stop Mobile Speak and start it again")
+        try openMenu()
+        try open(Words.codeFactory)
+        try choose(Words.stop)
+        hands.press("ret")
+        if hands.wait(30, for: { $0.softKeys.left.map { Words.agree.contains($0) } ?? false }) != nil { hands.pressAndWait("f1", limit: 20) }
+        hands.pause(5 * hands.pace)
+        try goIdle()
+        try openMenu()
+        try open(Words.codeFactory)
+        try choose(Words.start, last: true)
+        hands.press("ret")
+        hands.pause(15 * hands.pace)
+        try goIdle()
+        try openMenu()
+    }
+
+    /// The note about emergency calls comes up over whatever is there and takes the keys.
+    func closeNote(_ s: Screen) -> Bool {
+        guard s.contains(Words.emergency), s.softKeysAre(Words.ok) else { return false }
+        hands.pressAndWait("f1", limit: 20)
+        return true
+    }
+
     /// Opens a menu with this key and takes an entry of it.
     func menuEntry(_ key: String, _ names: [String]) throws {
         for _ in 0..<4 {
@@ -196,7 +225,7 @@ public final class PhoneSetup {
     /// Answers whatever the phone asks until the idle screen stands there.
     func reachIdle(limit: Double = 300, quiet: Double = 12) throws {
         let end = hands.now() + limit * hands.pace
-        var unknown = 0, last: [String] = [], idleSince: Double?
+        var unknown = 0, last: [String] = [], idleSince: Double?, failed = 0
         while hands.now() < end {
             try check()
             let s = hands.still()
@@ -208,7 +237,13 @@ public final class PhoneSetup {
                 continue
             }
             idleSince = nil
-            if try answer(s) { unknown = 0; continue }
+            do { if try answer(s) { unknown = 0; continue } } catch SetupError.stuck(let m, let screen) {
+                // something else may have come up in between: look again
+                failed += 1
+                trace("try \(failed): \(m.en) \(screen)")
+                if failed > 3 { throw SetupError.stuck(m, screen: screen) }
+                continue
+            }
             hands.pause(0.5)
             // the start-up animation and the notes that go away by themselves have no names on the selection keys
             guard s.softKeys.left != nil || s.softKeys.right != nil else { continue }
@@ -242,7 +277,11 @@ public final class PhoneSetup {
             tell(SetupMessage("Pasirenkamas regionas: Lietuva.", "Choosing the region: Lithuania."))
             // the list has a search field: three times key 5 is L; the arrows do it alone when that went wrong
             for _ in 0..<3 { hands.press("5") }
-            if hands.wait(12, for: { $0.highlighted?.text.hasPrefix("L") ?? false }) == nil { hands.press("backspace") }
+            if hands.wait(12, for: { $0.highlighted?.text.hasPrefix("L") ?? false }) == nil {
+                // a slow phone takes the three presses for J, J, J, and shows only what fits: empty the search field, then use the arrows
+                for _ in 0..<4 { hands.press("backspace"); hands.pause(0.5 * hands.pace) }
+                _ = hands.still(1)
+            }
             _ = try choose(Words.lithuania)
             try confirm("f1", gone: Words.region)
         } else if s.contains(Words.date) {
@@ -302,6 +341,7 @@ public final class PhoneSetup {
         var s = hands.still(), first: String?, moved = 0, jumped = false, blind = 0, sent = 0
         for _ in 0..<limit {
             try check()
+            if closeNote(s) { s = hands.still(1); continue }
             guard let at = s.highlighted else {
                 hands.pause(0.3)
                 s = hands.still()
@@ -546,16 +586,37 @@ public final class PhoneSetup {
 
     /// Types the numbers and compares what the phone shows. The editor goes to the next field by itself after the last digit of one.
     func enter(_ numbers: [(value: Int, digits: Int)], _ words: [String]) throws {
-        for _ in 0..<3 {
+        // the numbers and which one is marked, without the cursor
+        func digits(_ s: Screen) -> [String] { s.body.map { ($0.isHighlighted ? "*" : "") + $0.text.filter { $0.isNumber } } }
+        for _ in 0..<4 {
             try check()
+            if closeNote(hands.still()) { _ = hands.still(1) }
+            // To the first field, always with an arrow: after the last digit the phone marks the first field, but its cursor stands on the
+            // second. (From the first field the arrow goes round to the last.) A half typed number has a cursor instead of the mark and
+            // does not let the arrows out: fill it up. No waiting for a still screen here, the cursor blinks.
+            var stuck = 0
+            for n in 0..<16 {
+                let s = hands.read()
+                guard let label = s.body.first(where: { l in words.contains { l.text.hasPrefix($0) } }) else { break }
+                let value = s.body.filter { $0.frame.y > label.frame.y + 10 }.sorted { $0.frame.x < $1.frame.x }
+                if n > 0, value.count > 1, value[0].isHighlighted, value[0].text.allSatisfy({ $0.isNumber }), !value[1].isHighlighted { break }
+                let before = digits(s)
+                hands.press(stuck > 1 ? "0" : "left")
+                stuck = hands.wait(2, for: { digits($0) != before }) == nil ? stuck + 1 : 0
+                hands.pause(0.3 * hands.pace)
+            }
             for n in numbers {
                 // with Mobile Speak running the phone loses keys that come too soon after each other
-                for c in String(format: "%0\(n.digits)d", n.value) { hands.press(String(c)); hands.pause(0.5 * hands.pace) }
+                for c in String(format: "%0\(n.digits)d", n.value) {
+                    let before = digits(hands.read())
+                    hands.press(String(c))
+                    // Each digit changes what is shown. A slow phone has lost the first one after a pause.
+                    if hands.wait(4, for: { digits($0) != before }) == nil { trace("again \(c)"); hands.press(String(c)); _ = hands.wait(4) { digits($0) != before } }
+                    hands.pause(0.15)                              // no longer: the editor closes a half typed number by itself
+                }
             }
             if hands.wait(15, for: { self.fields($0, below: words) == numbers.map { $0.value } }) != nil { return }
             trace("typed wrong: \(hands.read().spoken)")
-            for _ in 0..<3 { hands.press("left") }
-            _ = hands.still(1)
         }
         throw fail("Datos ar laiko įvesti nepavyko.", "The date or time could not be entered.", hands.still())
     }

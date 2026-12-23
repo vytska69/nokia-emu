@@ -210,7 +210,8 @@ public final class FontScreenReader: ScreenReader {
         var kept: [(Chain, Box)] = []
         for c in chains {
             let b = box(c)
-            if !kept.contains(where: { overlap($0.1, b) }) { kept.append((c, b)) }
+            // (the marked month of a date stands in the gap of the rest, which is one text in another colour)
+            if !kept.contains(where: { k in overlap(k.1, b) && !apart(k.0, c) }) { kept.append((c, b)) }
         }
         // A single letter inside a picture is not text, unless words in the same letters and colour are on the screen too.
         let words = kept.filter { letters($0.0) >= 3 }.map { $0.0 }
@@ -227,6 +228,13 @@ public final class FontScreenReader: ScreenReader {
     private func overlap(_ a: Box, _ b: Box) -> Bool {
         let x = min(a.right, b.right) - max(a.x, b.x), y = min(a.bottom, b.bottom) - max(a.y, b.y)
         return x > 0 && y > 0 && 3 * x * y > min(a.width * a.height, b.width * b.height)
+    }
+
+    /// True when one text stands in a gap between the letters of the other.
+    private func apart(_ a: Chain, _ b: Chain) -> Bool {
+        func spans(_ c: Chain) -> [(Int, Int)] { c.hits.map { let g = sets[c.set].templates[$0.t]; return ($0.x + g.left, $0.x + g.left + g.width) } }
+        let p = spans(a), q = spans(b)
+        return near(a.color, b.color, 90) == false && !p.contains { x in q.contains { $0.0 < x.1 && x.0 < $0.1 } }
     }
 
     private func box(_ c: Chain) -> Box {

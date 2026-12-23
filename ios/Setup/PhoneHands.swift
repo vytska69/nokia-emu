@@ -103,8 +103,9 @@ public final class PhoneHands {
     }
 
     public func press(_ qcode: String, hold: Double = 0.12) {
+        // a slow phone looks at its keys less often; more than about half a second would count as a long press
         link.key(qcode, down: true)
-        pause(hold)
+        pause(min(max(hold, 0.45), hold * pace))
         link.key(qcode, down: false)
         pause(0.08)
     }
