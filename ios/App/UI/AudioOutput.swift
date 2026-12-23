@@ -11,7 +11,7 @@ final class AudioOutput {
         deinit { nokia_ring_free(pointer) }
     }
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private var source: AVAudioSourceNode?
     private var ring: Ring?                     // the writer's; changed under the lock
     private let lock = NSLock()
@@ -20,8 +20,14 @@ final class AudioOutput {
 
     init() {
         let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in self?.restart() })
-        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in self?.restart() })
+        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
+            if let self = self, note.object as? AVAudioEngine === self.engine { self.restart() }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            (self.engine, self.source) = (AVAudioEngine(), nil)     // the old one stays silent after this
+            self.restart()
+        })
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.ended.rawValue { self?.restart() }
         })

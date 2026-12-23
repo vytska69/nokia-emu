@@ -86,6 +86,7 @@ class FormViewController: UITableViewController {
             control.isOn = on
             control.addAction(UIAction { action in (action.sender as? UISwitch).map { change($0.isOn) } }, for: .valueChanged)
             cell.accessoryView = control
+            cell.accessibilityTraits = control.accessibilityTraits       // "switch", not "button"
             cell.selectionStyle = .none
         case .choice(let text, let selected, _):
             title.text = text

@@ -87,6 +87,8 @@ public struct PhoneStore {
         func q(_ url: URL) -> String { url.path.replacingOccurrences(of: ",", with: ",,") }     // a comma ends a QEMU option
         var a = ["nokia", "-M", "nokia-c5,secure-apps=on,secure-key=\(q(key)),clock=\(q(clock)),audiodev=snd,battery=\(battery),charging=\(charging ? "on" : "off")",
                  "-audiodev", "\(options.audioDriver),id=snd",
+                 // MB for translated code without JIT; QEMU's own choice is an eighth of the memory, for which iOS might end the app
+                 "-accel", "tcg,tb-size=256",
                  "-kernel", rom.path, "-initrd", images.path, "-display", "none", "-serial", "none", "-monitor", "none",
                  "-drive", "if=none,id=flash,format=raw,file=\(q(flash))"]
         if exists(card) { a += ["-drive", "if=none,id=card,format=raw,file=\(q(card))"] }

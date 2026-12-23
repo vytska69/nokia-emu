@@ -8,6 +8,12 @@ public final class KeySender {
         public var gap = 0.06                   // the shortest pause between two presses of a key
         public var long = 1.2                   // a long press made by an action
         public init() {}
+        /// Without JIT the phone looks at its keys less often. As in PhoneHands.press; still shorter than a long press.
+        public static var slowPhone: Timing {
+            var t = Timing()
+            (t.hold, t.gap) = (0.36, 0.1)
+            return t
+        }
     }
 
     /// Who holds a key. The key goes up when the last one lets go.

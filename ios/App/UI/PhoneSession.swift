@@ -70,7 +70,9 @@ final class PhoneSession {
         let battery = Self.battery()
         if !engine.start(store.arguments(battery: battery.percent, charging: battery.charging)) {
             ended(-1, engine.lastError)
+            return
         }
+        if !engine.isFast { keys.timing = .slowPhone }
         UIApplication.shared.isIdleTimerDisabled = true
     }
 

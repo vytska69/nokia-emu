@@ -7,6 +7,7 @@ final class RunViewController: UIViewController {
     private let close = UIButton(type: .system), pause = UIButton(type: .system), mode = UIButton(type: .system), settings = UIButton(type: .system)
     private let panel = PreparationPanel()
     private var typed: [Int: PhoneKey] = [:]    // keys of the external keyboard that are down
+    private var hasShownEnd = false
 
     init(_ session: PhoneSession) {
         self.session = session
@@ -105,9 +106,11 @@ final class RunViewController: UIViewController {
 
     private func stateChanged() {
         updatePause()
-        if case .stopped(let error) = session.state, view.window != nil {
+        if case .stopped(let error) = session.state, view.window != nil, !hasShownEnd {
+            hasShownEnd = true
             let show = { self.showEnd(error) }
-            if presentedViewController is UINavigationController { dismiss(animated: false, completion: show) } else if presentedViewController == nil { show() }
+            // also in place of another message, or the user would stay on a phone that no longer answers
+            if presentedViewController != nil { dismiss(animated: false, completion: show) } else { show() }
         }
     }
 
