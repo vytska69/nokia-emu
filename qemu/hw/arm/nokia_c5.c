@@ -671,6 +671,15 @@ static void c5_dsp_step(void *opaque)
         if ((cell[0xb] & 0xa) == 2 && cell[2] == 0 && cell[3] == 0xf3 && msg[7] == 0x2d && msg[9] == 0 && lduw_be_p(cell + 4) == 0x18) {
             c5_tone_request(msg);
         }
+        if (!(cell[0xb] & 0xa) && cell[3] == 0xda) {
+            /*
+             * The watchdog of the cellular software (0xc63b7f5c) asks the DSP every 8th time whether it is alive and resets the
+             * phone when no message with the same resource comes back (timer 0xdb, 0xc63c7b30, 0xc63c7c16, 0xc63c7d68). The rest of
+             * the answer is not looked at there; a copy of the request is assumed.
+             */
+            uint8_t alive[16] = { 0x12, cell[2], cell[1], 0xda, 0, 4, [0xb] = 4 };
+            c5_dsp_send(alive);
+        }
         if (!(cell[0xb] & 8) && cell[2] == 0x6c && cell[3] == 0xf3) {
             if (!(cell[0xb] & 2)) {
                 memcpy(msg, cell, 10);
