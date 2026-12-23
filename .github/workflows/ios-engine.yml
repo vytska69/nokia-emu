@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
       - id: key
         run: echo "sources=${{ hashFiles('ios/Engine/**', 'ios/scripts/**', 'qemu/**') }}" >> "$GITHUB_OUTPUT"
       - id: done
@@ -56,6 +58,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
       - id: built
         uses: actions/cache@v4
         with: { path: host, key: "host-1-${{ matrix.name }}-${{ hashFiles('ios/Engine/**', 'ios/scripts/**', 'qemu/**') }}" }
@@ -66,7 +70,7 @@ jobs:
           if [ "$(uname)" = Darwin ]; then brew install ninja pkgconf glib >/dev/null 2>&1 || true
           else sudo apt-get update -q >/dev/null; sudo apt-get install -qy ninja-build libglib2.0-dev flex bison python3-venv >/dev/null; fi
           ios/scripts/build-host.sh host 2>&1 | tee ci-log.txt
-          rm -rf host/qemu host/JIT host/TCTI host/qemu-9.2.4.tar.xz
+          rm -rf host/qemu host/JIT host/TCTI host/python host/*.tar.xz
       - name: Test
         run: |
           set -o pipefail

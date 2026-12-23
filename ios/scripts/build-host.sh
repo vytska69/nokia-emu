@@ -12,12 +12,14 @@ if [ "$(uname)" = Darwin ]; then
 else
   EXT=so; NAME=; DL='-ldl -lpthread'
 fi
+# QEMU's configure needs a Python with distlib
+[ -x "$OUT/python/bin/python3" ] || { ${PYTHON:-python3} -m venv "$OUT/python"; "$OUT/python/bin/pip" -q install distlib; }
 kinds=JIT
 case $(uname -m) in arm64|aarch64) kinds="JIT TCTI";; esac
 for kind in $kinds; do
   mkdir -p "$OUT/$kind"; cd "$OUT/$kind"
   more=(); [ $kind = JIT ] || more=(--enable-tcg-threaded-interpreter)
-  [ -f build.ninja ] || "$QEMU/configure" "${ENGINE_OPTIONS[@]}" ${more[@]+"${more[@]}"} > configure.txt 2>&1 || { tail -40 configure.txt; exit 1; }
+  [ -f build.ninja ] || "$QEMU/configure" --python="$OUT/python/bin/python3" "${ENGINE_OPTIONS[@]}" ${more[@]+"${more[@]}"} > configure.txt 2>&1 || { tail -40 configure.txt; exit 1; }
   ninja ${JOBS:+-j$JOBS} libqemu-arm-softmmu.$EXT > ninja.txt 2>&1 || { grep -A12 "error:\|FAILED" ninja.txt | head -60; exit 1; }
   cp libqemu-arm-softmmu.$EXT "$OUT/libNokia$kind.$EXT"
 done

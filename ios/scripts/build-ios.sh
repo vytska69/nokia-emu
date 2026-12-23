@@ -75,6 +75,8 @@ if [ ! -d "$OUT/qemu/subprojects/libucontext" ]; then
   git -C "$OUT/ucontext.new" checkout -q $UCONTEXT
   mv "$OUT/ucontext.new" "$OUT/qemu/subprojects/libucontext"
 fi
+# QEMU's configure needs a Python with distlib
+[ -x "$OUT/python/bin/python3" ] || { ${PYTHON:-python3} -m venv "$OUT/python"; "$OUT/python/bin/pip" -q install distlib; }
 mkdir -p "$OUT/Frameworks"
 framework() {      # NAME BINARY
   local d=$OUT/Frameworks/$1.framework
@@ -104,7 +106,7 @@ for kind in JIT TCTI; do
   more=(); [ $kind = JIT ] || more=(--enable-tcg-threaded-interpreter)
   if [ ! -f build.ninja ]; then
     CC="$CLANG $FLAGS" CXX="$CLANG++ $FLAGS" OBJCC="$CLANG $FLAGS" AR=$(tool ar) NM=$(tool nm) RANLIB=$(tool ranlib) STRIP=$(tool strip) \
-      run "$OUT/qemu/configure" --cross-prefix= --cpu=aarch64 --host-cc=cc "${ENGINE_OPTIONS[@]}" ${more[@]+"${more[@]}"} \
+      run "$OUT/qemu/configure" --cross-prefix= --cpu=aarch64 --host-cc=cc --python="$OUT/python/bin/python3" "${ENGINE_OPTIONS[@]}" ${more[@]+"${more[@]}"} \
       --enable-ucontext --with-coroutine=libucontext --disable-cocoa --disable-coreaudio --extra-ldflags="-framework CoreFoundation -framework Foundation -liconv"
   fi
   run ninja ${JOBS:+-j$JOBS} libqemu-arm-softmmu.dylib
