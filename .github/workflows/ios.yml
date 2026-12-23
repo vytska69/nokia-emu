@@ -1,0 +1,81 @@
+# The app: NokiaEmu.ipa, not signed (AltStore signs it with the user's own Apple ID), published in the release "ios-latest".
+# There is no firmware in it, nor in this repository; the user imports his own in the app.
+name: iOS app
+on:
+  push:
+    branches: [main]
+    paths: ['ios/**', 'qemu/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+permissions:
+  contents: write            # the release
+concurrency:
+  group: ios-app-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: brew install xcodegen
+      # the engine, with the caches of ios-engine.yml
+      - id: engine
+        uses: actions/cache@v4
+        with: { path: out/Frameworks, key: "ios-frameworks-1-${{ hashFiles('ios/Engine/**', 'ios/scripts/**', 'qemu/**') }}" }
+      - if: steps.engine.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with: { path: out/deps, key: "ios-deps-1-${{ hashFiles('ios/scripts/build-ios.sh') }}" }
+      - if: steps.engine.outputs.cache-hit != 'true'
+        name: Engine
+        run: |
+          brew install meson ninja pkgconf glib >/dev/null 2>&1 || true
+          ios/scripts/build-ios.sh out
+      - name: App
+        run: ios/build-ipa.sh out/Frameworks out/ipa ${{ github.run_number }}
+      - uses: actions/upload-artifact@v4
+        with: { name: NokiaEmu, path: out/ipa/NokiaEmu.ipa, if-no-files-found: error }
+      - name: Release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cat > notes.md <<X
+          NokiaEmu for iPhone, iOS 15 and later. Not signed: install it with AltStore.
+          It contains no Nokia software; you need your own firmware files.
+          Built from commit $GITHUB_SHA. The emulator is QEMU 9.2.4 (GPL-2.0) with the changes in \`qemu/\` and \`ios/Engine/\` of that commit;
+          \`ios/scripts/build-ios.sh\` builds it.
+          X
+          gh release view ios-latest >/dev/null 2>&1 || gh release create ios-latest --target "$GITHUB_SHA" --prerelease --title "NokiaEmu iOS" --notes-file notes.md
+          gh release upload ios-latest out/ipa/NokiaEmu.ipa --clobber
+          gh release edit ios-latest --notes-file notes.md
+
+  # The same app with a stand-in for the emulator, in the simulator: does it start, and what does it look like?
+  demo:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - name: Build
+        run: |
+          mkdir -p out && (cd ios && xcodegen generate --quiet)
+          xcodebuild -project ios/NokiaEmu.xcodeproj -scheme NokiaDemo -configuration Debug -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath out/xcode CODE_SIGNING_ALLOWED=NO build > out/xcode.log 2>&1 \
+            || { grep -E "error:|\*\* BUILD" out/xcode.log | sort -u | head -80; exit 1; }
+      - name: Start
+        run: |
+          id=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          phones = [d for r, l in json.load(sys.stdin)['devices'].items() if 'iOS' in r for d in l if d['name'].startswith('iPhone')]
+          print(phones[-1]['udid'])")
+          xcrun simctl bootstatus "$id" -b
+          xcrun simctl install "$id" out/xcode/Build/Products/Debug-iphonesimulator/NokiaDemo.app
+          xcrun simctl launch "$id" lt.nokiaemu.demo -AppleLanguages '(lt)'
+          sleep 15
+          xcrun simctl io "$id" screenshot out/start.png
+          xcrun simctl spawn "$id" launchctl list | grep lt.nokiaemu.demo
+      - uses: actions/upload-artifact@v4
+        with: { name: pictures, path: out/start.png, if-no-files-found: error }

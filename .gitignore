@@ -15,3 +15,8 @@ build/
 out/
 __pycache__/
 *.pyc
+
+# Made by xcodegen and ios/build-ipa.sh
+ios/*.xcodeproj/
+ios/Frameworks/
+ios/App/Info-*.plist
