@@ -1,0 +1,77 @@
+# The engine of the iOS app: QEMU with the nokia-c5 machine as frameworks for iPhones, and tests without any firmware.
+# The app's workflow calls this one (workflow_call) or takes the artifact "ios-frameworks": Frameworks.tar with
+# NokiaEngine.framework, NokiaJIT.framework, NokiaTCTI.framework (arm64, iOS 15+, not signed).
+name: iOS engine
+on:
+  push:
+    paths: ['ios/Engine/**', 'ios/scripts/**', 'qemu/**', '.github/workflows/ios-engine.yml']
+  pull_request:
+    paths: ['ios/Engine/**', 'ios/scripts/**', 'qemu/**', '.github/workflows/ios-engine.yml']
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: ios-engine-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - id: key
+        run: echo "sources=${{ hashFiles('ios/Engine/**', 'ios/scripts/**', 'qemu/**') }}" >> "$GITHUB_OUTPUT"
+      - id: done
+        uses: actions/cache@v4
+        with: { path: out/Frameworks, key: "ios-frameworks-1-${{ steps.key.outputs.sources }}" }
+      - if: steps.done.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with: { path: out/deps, key: "ios-deps-1-${{ hashFiles('ios/scripts/build-ios.sh') }}" }
+      - if: steps.done.outputs.cache-hit != 'true'
+        name: Build
+        run: |
+          set -o pipefail
+          brew install meson ninja pkgconf glib >/dev/null 2>&1 || true
+          ( sw_vers; xcodebuild -version; time ios/scripts/build-ios.sh out ) 2>&1 | tee ci-log.txt
+      - run: tar cf Frameworks.tar -C out Frameworks && ls -la Frameworks.tar
+      - uses: actions/upload-artifact@v4
+        with: { name: ios-frameworks, path: Frameworks.tar, if-no-files-found: error }
+      - if: failure()
+        run: ios/scripts/ci-log.sh ios ci-log.txt
+
+  # The same sources for the runner itself: Apple silicon and a 64-bit ARM server. A small program without firmware checks and
+  # times the processor of both engines (ios/Engine/test/guest.c).
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, name: mac }
+          - { os: ubuntu-24.04-arm, name: linux }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - id: built
+        uses: actions/cache@v4
+        with: { path: host, key: "host-1-${{ matrix.name }}-${{ hashFiles('ios/Engine/**', 'ios/scripts/**', 'qemu/**') }}" }
+      - name: Build
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          set -o pipefail
+          if [ "$(uname)" = Darwin ]; then brew install ninja pkgconf glib >/dev/null 2>&1 || true
+          else sudo apt-get update -q >/dev/null; sudo apt-get install -qy ninja-build libglib2.0-dev flex bison python3-venv >/dev/null; fi
+          ios/scripts/build-host.sh host 2>&1 | tee ci-log.txt
+          rm -rf host/qemu host/JIT host/TCTI host/qemu-9.2.4.tar.xz
+      - name: Test
+        run: |
+          set -o pipefail
+          ( uname -a; sysctl -n machdep.cpu.brand_string 2>/dev/null || lscpu | grep Model; python3 ios/Engine/test/guest-test.py 8 host/engine_test jit tcti ) 2>&1 | tee ci-times.txt
+      - if: always()
+        run: ios/scripts/ci-log.sh ${{ matrix.name }}-times ci-times.txt notice
+      - if: failure()
+        run: ios/scripts/ci-log.sh ${{ matrix.name }} ci-log.txt

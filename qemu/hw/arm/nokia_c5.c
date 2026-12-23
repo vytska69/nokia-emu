@@ -118,19 +118,21 @@ static const struct {
  */
 #define C5_INTC_BASE    0x20400000
 #define C5_NIRQ         0x1a5
+#define C5_IRQ_WORDS    DIV_ROUND_UP(C5_NIRQ, 64)
 static struct {
     qemu_irq cpu_irq;
-    uint8_t enabled[C5_NIRQ];
-    uint8_t level[C5_NIRQ];
+    uint64_t enabled[C5_IRQ_WORDS];     /* a bit for each source */
+    uint64_t level[C5_IRQ_WORDS];
     uint8_t named[C5_NIRQ];   /* already logged */
     uint32_t lock;
 } c5_intc;
 
 static int c5_intc_vector(void)
 {
-    for (int n = 0; n < C5_NIRQ; n++) {
-        if (c5_intc.enabled[n] && c5_intc.level[n]) {
-            return n;
+    for (int w = 0; w < C5_IRQ_WORDS; w++) {
+        uint64_t pending = c5_intc.enabled[w] & c5_intc.level[w];
+        if (pending) {
+            return w * 64 + ctz64(pending);
         }
     }
     return -1;
@@ -143,8 +145,11 @@ static void c5_intc_update(void)
 
 static void c5_set_irq(int n, int level)
 {
-    c5_intc.level[n] = level;
-    c5_intc_update();
+    uint64_t old = c5_intc.level[n / 64];
+    c5_intc.level[n / 64] = deposit64(old, n % 64, 1, level != 0);
+    if (c5_intc.level[n / 64] != old) {
+        c5_intc_update();
+    }
 }
 
 static void c5_intc_enable(uint32_t n, bool on)
@@ -154,9 +159,9 @@ static void c5_intc_enable(uint32_t n, bool on)
         qemu_log_mask(LOG_UNIMP, "intc: source 0x%x enabled for the first time\n", n);
     }
     if (n == 0xffffffff) {
-        memset(c5_intc.enabled, on, sizeof(c5_intc.enabled));
+        memset(c5_intc.enabled, on ? 0xff : 0, sizeof(c5_intc.enabled));
     } else if (n < C5_NIRQ) {
-        c5_intc.enabled[n] = on;
+        c5_intc.enabled[n / 64] = deposit64(c5_intc.enabled[n / 64], n % 64, 1, on);
     }
     c5_intc_update();
 }
@@ -2637,9 +2642,57 @@ static struct {
 } c5_nand;
 #define NREG(n)         c5_nand.regs[(n) - 0xf000]
 
+/*
+ * Demand paging reads the flash all the time, and each read of the image goes through a thread of QEMU while the phone waits. So 16 pages
+ * are read at once and the last 128 such pieces (4 MiB) are kept. Writes go to the image at once.
+ */
+#define C5_NAND_PIECE   16
+#define C5_NAND_KEPT    128
+static struct {
+    int64_t piece;              /* 0: empty, otherwise its number + 1 */
+    uint64_t used;
+    uint8_t *data;
+} c5_nand_kept[C5_NAND_KEPT];
+
+static uint8_t *c5_nand_keep(int64_t page, bool load)
+{
+    static uint64_t clock;
+    int64_t piece = page / C5_NAND_PIECE;
+    int at = 0;
+    for (int n = 0; n < C5_NAND_KEPT; n++) {
+        if (c5_nand_kept[n].piece == piece + 1) {
+            c5_nand_kept[n].used = ++clock;
+            return c5_nand_kept[n].data + page % C5_NAND_PIECE * C5_NAND_PAGE;
+        }
+        if (c5_nand_kept[n].used < c5_nand_kept[at].used) {
+            at = n;
+        }
+    }
+    if (!load) {
+        return NULL;
+    }
+    if (!c5_nand_kept[at].data) {
+        c5_nand_kept[at].data = g_malloc(C5_NAND_PIECE * C5_NAND_PAGE);
+    }
+    c5_nand_kept[at].piece = 0;
+    if (blk_pread(c5_nand.blk, piece * C5_NAND_PIECE * C5_NAND_PAGE, C5_NAND_PIECE * C5_NAND_PAGE, c5_nand_kept[at].data, 0) < 0) {
+        return NULL;
+    }
+    c5_nand_kept[at].piece = piece + 1;
+    c5_nand_kept[at].used = ++clock;
+    return c5_nand_kept[at].data + page % C5_NAND_PIECE * C5_NAND_PAGE;
+}
+
 static void c5_nand_page(int block, int page, uint8_t *data, bool write)
 {
     int64_t at = (int64_t)(block * C5_NAND_PAGES + page) * C5_NAND_PAGE;
+    uint8_t *kept = c5_nand.blk ? c5_nand_keep(block * C5_NAND_PAGES + page, !write) : NULL;
+    if (kept) {
+        memcpy(write ? kept : data, write ? data : kept, C5_NAND_PAGE);
+        if (!write) {
+            return;
+        }
+    }
     if (!c5_nand.blk) {
         memset(data, 0xff, write ? 0 : C5_NAND_PAGE);
     } else if ((write ? blk_pwrite(c5_nand.blk, at, C5_NAND_PAGE, data, 0) : blk_pread(c5_nand.blk, at, C5_NAND_PAGE, data, 0)) < 0) {
@@ -3013,6 +3066,9 @@ static void nokia_c5_init(MachineState *machine)
     define_one_arm_cp_reg(cpu, &dscr);
     object_property_set_bool(OBJECT(cpu), "reset-hivecs", true, &error_fatal);
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+#ifdef CPU_HAS_TLB_CONTEXTS
+    CPU(cpu)->tb_jmp_global = 0x80000000;      /* ROM, kernel and drivers are at the same address in every process */
+#endif
     c5_intc.cpu_irq = qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ);
     for (int n = 0; n <= C5_NTIMER; n++) {
         c5_timer[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_timer_expire, (void *)(intptr_t)n);
@@ -3270,6 +3326,9 @@ static void nokia_c5_machine_init(MachineClass *mc)
      * 128 MiB the kernel faults "RAM-ALLOC -6". 256 MiB leaves the system the memory it expects.
      */
     mc->default_ram_size = 256 * MiB;
+#ifdef CPU_HAS_TLB_CONTEXTS                     /* ios/Engine/patches: the speed changes in QEMU's processor */
+    mc->minimum_page_bits = 12;                /* Symbian uses no 1 KiB pages; with them every page counts as a large one */
+#endif
     mc->default_ram_id = "c5.sdram";
     mc->ignore_memory_transaction_failures = false;
     machine_add_audiodev_property(mc);

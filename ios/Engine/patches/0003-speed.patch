@@ -1,6 +1,7 @@
 Subject: speed: keep the TLB of each address space, one jump cache for all, 4 KiB pages, cheaper device accesses
 
-Start-up of the C5-00 to an idle processor needs about a third of the time (docs/ios-engine.md).
+Measurements and reasons: docs/ios-engine.md. Assumes what is true for this phone: one processor, a memory map that does not change
+after the start, and the same mapping from tb_jmp_global on in every address space.
 SPDX-License-Identifier: GPL-2.0-or-later
 ---
 diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
@@ -383,7 +384,7 @@ index eaa3cee..ceebda8 100644
      }
  
 diff --git a/accel/tcg/tb-hash.h b/accel/tcg/tb-hash.h
-index a0c61f2..36675f3 100644
+index a0c61f2..67ffddf 100644
 --- a/accel/tcg/tb-hash.h
 +++ b/accel/tcg/tb-hash.h
 @@ -30,24 +30,22 @@
@@ -391,8 +392,8 @@ index a0c61f2..36675f3 100644
     addresses on the same page.  The top bits are the same.  This allows
     TLB invalidation to quickly clear a subset of the hash table.  */
 -#define TB_JMP_PAGE_BITS (TB_JMP_CACHE_BITS / 2)
-+/* Entries for a page. ARM and Thumb code start at even addresses, so bit 0 is left out. */
-+#define TB_JMP_PAGE_BITS 7
++/* Entries for a page: ARM code starts at multiples of 4, Thumb code at even addresses. */
++#define TB_JMP_PAGE_BITS 8
  #define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
  #define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
  #define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE)
@@ -413,7 +414,7 @@ index a0c61f2..36675f3 100644
 -    tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
 -    return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
 -           | (tmp & TB_JMP_ADDR_MASK));
-+    return tb_jmp_cache_hash_page(pc) | (((pc >> 1) ^ (pc >> (TB_JMP_PAGE_BITS + 1))) & TB_JMP_ADDR_MASK);
++    return tb_jmp_cache_hash_page(pc) | (((pc >> 2) ^ (pc >> 10) ^ (pc << 6)) & TB_JMP_ADDR_MASK);
  }
  
  #else

@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 d=$(mktemp -d)
 clang --target=armv6k-none-eabi -mcpu=arm1176jz-s -marm -mfloat-abi=soft -O2 -ffreestanding -fno-builtin -fno-pic \
   -DGUEST_ROUNDS=400 -DGUEST_SUM=${GUEST_SUM:-0xc2fbf94a} -c guest.c -o $d/guest.o
-printf 'SECTIONS { . = 0x10900000; .all : { *(.start) *(.text*) *(.rodata*) *(.data*) *(.bss*) } /DISCARD/ : { *(.ARM*) *(.comment*) *(.note*) } }' > $d/l.ld
+printf 'SECTIONS { . = 0x10900000; .all : { *(.start) *(.text*) *(.rodata*) } . = 0x13005000; .bss (NOLOAD) : { *(.data*) *(.bss*) *(COMMON) } /DISCARD/ : { *(.ARM*) *(.comment*) *(.note*) } }' > $d/l.ld
 ld.lld -T $d/l.ld $d/guest.o -o $d/guest.elf
 llvm-objcopy -O binary $d/guest.elf $d/guest.bin
 python3 - $d/guest.bin guest.hex <<'P'

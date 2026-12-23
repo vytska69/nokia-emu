@@ -1,0 +1,26 @@
+#!/bin/bash
+# Build the engine for this computer (Linux or macOS), to test it: OUT/libNokiaEngine, OUT/libNokiaJIT, on arm64 also OUT/libNokiaTCTI,
+# and the test program OUT/engine_test.     ios/scripts/build-host.sh OUT [QEMU tree made by prepare-qemu.sh]
+# Needs ninja, glib, flex, bison, python3-venv.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")/../.." && pwd)
+mkdir -p "$1"; OUT=$(cd "$1" && pwd); QEMU=${2:-$OUT/qemu}
+source "$HERE/ios/scripts/engine-options.sh"
+[ -d "$QEMU" ] || "$HERE/ios/scripts/prepare-qemu.sh" "$QEMU"
+if [ "$(uname)" = Darwin ]; then
+  EXT=dylib; NAME='-install_name @rpath/libNokiaEngine.dylib'; DL=
+else
+  EXT=so; NAME=; DL='-ldl -lpthread'
+fi
+kinds=JIT
+case $(uname -m) in arm64|aarch64) kinds="JIT TCTI";; esac
+for kind in $kinds; do
+  mkdir -p "$OUT/$kind"; cd "$OUT/$kind"
+  more=(); [ $kind = JIT ] || more=(--enable-tcg-threaded-interpreter)
+  [ -f build.ninja ] || "$QEMU/configure" "${ENGINE_OPTIONS[@]}" ${more[@]+"${more[@]}"} > configure.txt 2>&1 || { tail -40 configure.txt; exit 1; }
+  ninja ${JOBS:+-j$JOBS} libqemu-arm-softmmu.$EXT > ninja.txt 2>&1 || { grep -A12 "error:\|FAILED" ninja.txt | head -60; exit 1; }
+  cp libqemu-arm-softmmu.$EXT "$OUT/libNokia$kind.$EXT"
+done
+cc -O2 -Wall -shared -fPIC -fvisibility=hidden $NAME -o "$OUT/libNokiaEngine.$EXT" "$HERE/ios/Engine/nokia_engine.c" $DL
+cc -O2 -Wall -I"$HERE/ios/Engine" -o "$OUT/engine_test" "$HERE/ios/Engine/test/engine_test.c" -L"$OUT" -lNokiaEngine -Wl,-rpath,"$OUT" -lm
+ls -la "$OUT"/libNokia* "$OUT/engine_test"
