@@ -152,6 +152,7 @@ public final class FontScreenReader: ScreenReader {
     /// In some sizes the capital O and the zero have the same pixels: beside letters it is the letter.
     static func sortOutZeros(_ text: String) -> String {
         var c = Array(text)
+        if c.count > 1, c.allSatisfy({ $0 == "0" || $0 == "O" }) { return String(repeating: "0", count: c.count) }      // the hour at midnight
         for i in c.indices where c[i] == "0" || c[i] == "O" {
             let near = [i - 1, i + 1].filter { c.indices.contains($0) }.map { c[$0] }
             if near.contains(where: { $0.isLetter && $0 != "O" }), !near.contains(where: { $0.isNumber && $0 != "0" }) { c[i] = "O" }
@@ -531,12 +532,17 @@ public final class FontScreenReader: ScreenReader {
     private func highlight(_ l: inout [Line], _ frame: Frame) {
         func light(_ c: UInt32) -> Int { Int(c >> 16) * 3 + Int(c >> 8 & 255) * 6 + Int(c & 255) }
         func onDark(_ x: Line) -> Bool { light(x.color) > light(x.background) }
+        func besides(_ a: Line, _ b: Line) -> Bool {
+            let gap = b.frame.x - a.frame.right
+            return abs(a.frame.y - b.frame.y) <= 4 && gap >= 0 && gap <= 14 && abs(a.fontSize - b.fontSize) <= 2 && a.fontSize >= 16 && onDark(a) != onDark(b)
+        }
         let list = l.indices.filter { l[$0].frame.y >= 44 && l[$0].frame.bottom < frame.height - 24 }
         var single: [Int] = [], i = 0
         while i < list.count {
             var run = [list[i]]
             i += 1
-            while i < list.count, l[list[i]].continues, list[i] == run.last! + 1 { run.append(list[i]); i += 1 }
+            // (the colon beside a marked number may be lost, so pieces with a small gap are one field, too)
+            while i < list.count, list[i] == run.last! + 1, l[list[i]].continues || besides(l[run.last!], l[list[i]]) { run.append(list[i]); i += 1 }
             if run.count == 1 { single += run; continue }
             // A field with one part selected (the year of a date): the part whose background is not that of the field.
             let y = l[run[0]].frame.y + 5, x0 = max(0, l[run[0]].frame.x - 8), x1 = min(frame.width - 1, l[run.last!].frame.right + 8)

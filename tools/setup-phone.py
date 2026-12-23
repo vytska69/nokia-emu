@@ -127,6 +127,8 @@ def main():
         elif word == 'sound':
             child.stdin.write(struct.pack('<d', sound.heard()))
             child.stdin.flush()
+        elif word == 'restart':
+            qmp('system_reset')
         elif word == 'save':
             png(rest, *qmp.frame())
         else:

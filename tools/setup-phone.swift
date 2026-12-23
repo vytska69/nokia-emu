@@ -20,6 +20,7 @@ final class Link: PhoneLink {
     }
     func key(_ qcode: String, down: Bool) { ask("key \(qcode) \(down ? "down" : "up")") }
     func secondsWithSound() -> Double { ask("sound"); return read(8).withUnsafeBytes { $0.loadUnaligned(as: Double.self) } }
+    func restart() -> Bool { ask("restart"); return true }
     func say(_ s: String) { ask(s) }
 }
 

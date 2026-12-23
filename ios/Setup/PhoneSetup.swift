@@ -113,17 +113,31 @@ public final class PhoneSetup {
         // Before the first start of Mobile Speak: its trial time is counted from the real day.
         if moved { try setClock(to: plan.now) }
         tell(SetupMessage("Paleidžiamas „Mobile Speak“ ir parenkamas balsas.", "Starting Mobile Speak and choosing the voice."))
+        do { try speakOutside() } catch SetupError.stuck(let m, let screen) {
+            // Seen after a setup: the menu does not open any more, or Mobile Speak stays silent. Both were well after a restart.
+            trace("restart: \(m.en) \(screen)")
+            guard link.restart() else { throw SetupError.stuck(m, screen: screen) }
+            tell(SetupMessage("Telefonas įsijungia iš naujo.", "The phone restarts."))
+            hands.pause(5)
+            try reachIdle()
+            if !showsDate(plan.now) { try setClock(to: plan.now) }
+            try speakOutside()
+        }
+        try goIdle()
+        tell(SetupMessage("Telefonas paruoštas. „Mobile Speak“ kalba.", "The phone is ready. Mobile Speak is speaking."))
+    }
+
+    /// It has to go on speaking outside its own settings, too, before the user is told so.
+    func speakOutside() throws {
         try again(2, startSpeech)
-        // It has to go on speaking outside its own settings, too, before the user is told so.
         try openMenu()
         hands.pause(5 * hands.pace)
-        if !speaks() { try restartReader() }
+        if speaks() { return }
+        try restartReader()
         guard speaks() else {
             throw fail("„Mobile Speak“ įdiegtas, bet nutilo. Gali padėti telefono išjungimas ir įjungimas arba reikėti licencijos.",
                        "Mobile Speak is installed but fell silent. Turning the phone off and on may help, or it needs a licence.", hands.still())
         }
-        try goIdle()
-        tell(SetupMessage("Telefonas paruoštas. „Mobile Speak“ kalba.", "The phone is ready. Mobile Speak is speaking."))
     }
 
     /// Starts Mobile Speak through its own settings, chooses the voice there and listens whether the phone speaks.
@@ -591,18 +605,23 @@ public final class PhoneSetup {
         for _ in 0..<4 {
             try check()
             if closeNote(hands.still()) { _ = hands.still(1) }
-            // To the first field, always with an arrow: after the last digit the phone marks the first field, but its cursor stands on the
-            // second. (From the first field the arrow goes round to the last.) A half typed number has a cursor instead of the mark and
-            // does not let the arrows out: fill it up. No waiting for a still screen here, the cursor blinks.
-            var stuck = 0
-            for n in 0..<16 {
-                let s = hands.read()
-                guard let label = s.body.first(where: { l in words.contains { l.text.hasPrefix($0) } }) else { break }
+            // To the first field with the arrow, which goes round from the first to the last. The mark counts only after an arrow has moved it:
+            // with Mobile Speak running the first one works late, and the picture before it would be believed. A half typed number has a
+            // cursor instead of the mark and does not let the arrows out: fill it up. (No waiting for a still screen, the cursor blinks.)
+            func atFirst(_ s: Screen) -> Bool {
+                guard let label = s.body.first(where: { l in words.contains { l.text.hasPrefix($0) } }) else { return false }
                 let value = s.body.filter { $0.frame.y > label.frame.y + 10 }.sorted { $0.frame.x < $1.frame.x }
-                if n > 0, value.count > 1, value[0].isHighlighted, value[0].text.allSatisfy({ $0.isNumber }), !value[1].isHighlighted { break }
-                let before = digits(s)
-                hands.press(stuck > 1 ? "0" : "left")
-                stuck = hands.wait(2, for: { digits($0) != before }) == nil ? stuck + 1 : 0
+                return value.first?.isHighlighted == true && !value.dropFirst().contains { $0.isHighlighted }    // (what touches is one line)
+            }
+            var unmoved = 0
+            for n in 0..<16 {
+                if n > 0, unmoved == 0, atFirst(hands.read()) {
+                    hands.pause(0.7 * hands.pace)
+                    if atFirst(hands.read()) { break }
+                }
+                let before = digits(hands.read())
+                hands.press(unmoved > 1 ? "0" : "left")
+                unmoved = hands.wait(4, for: { digits($0) != before }) == nil ? unmoved + 1 : 0
                 hands.pause(0.3 * hands.pace)
             }
             for n in numbers {

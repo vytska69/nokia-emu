@@ -8,6 +8,11 @@ public protocol PhoneLink: AnyObject {
     func key(_ qcode: String, down: Bool)
     /// Seconds in which the phone made a sound since the last question.
     func secondsWithSound() -> Double
+    /// Turns the phone off and on again. False where that is not possible.
+    func restart() -> Bool
+}
+public extension PhoneLink {
+    func restart() -> Bool { false }
 }
 
 /// One reading of the screen.
