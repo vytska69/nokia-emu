@@ -16,7 +16,7 @@ public enum ImportError: Error, Equatable, LocalizedError {
     case cancelled
     case noFirmware
     case missingPart(FirmwarePart)
-    /// The rofs2 files among which nothing chooses
+    /// The files among which nothing chooses
     case severalVariants([String])
     case unknownModel(String)                   // name of the core file
     case unsupportedModel(String)               // "RM-123"
@@ -48,8 +48,9 @@ public enum ImportError: Error, Equatable, LocalizedError {
             return language.pick("Programinė įranga nepilna: trūksta failo „\(part.rawValue)“ su galūne .fpsx.",
                                  "The firmware is incomplete: the \(part.rawValue) file ending in .fpsx is missing.")
         case .severalVariants(let files):
-            return language.pick("Čia yra kelių regionų kalbos: \(files.joined(separator: ", ")). Palikite tik vieną „rofs2“ failą ir bandykite dar kartą.",
-                                 "Here are the languages of several regions: \(files.joined(separator: ", ")). Leave only one rofs2 file and try again.")
+            let names = files.joined(separator: ", ")
+            return language.pick("Čia yra kelių regionų arba operatorių failai: \(names). Pasirinkite visą aplanką, kuriame yra ir vienas .vpl failas, skirtas jūsų telefonui, arba palikite tik vieną iš šių failų.",
+                                 "Here are files for several regions or operators: \(names). Choose the whole folder that also holds one .vpl file, the one for your phone, or leave only one of these files.")
         case .unknownModel(let file):
             return language.pick("Iš failo pavadinimo neaišku, kuris tai telefonas: \(file).",
                                  "The file name does not say which phone this is: \(file).")
@@ -96,13 +97,19 @@ public enum ImportError: Error, Equatable, LocalizedError {
 /// What the import is doing now. `fraction` goes from 0 to 1 over the whole import.
 public struct ImportProgress: Equatable, Sendable {
     public enum Stage: Equatable, Sendable {
-        case erasing, reading(FirmwarePart), system, radio, finishing
+        case searching, erasing, reading(FirmwarePart), system, radio, finishing
     }
     public let stage: Stage
     public let fraction: Double
 
+    public init(stage: Stage, fraction: Double) {
+        self.stage = stage
+        self.fraction = fraction
+    }
+
     public func message(in language: Language = .current) -> String {
         switch stage {
+        case .searching: return language.pick("Ieškoma programinės įrangos", "Looking for the firmware")
         case .erasing: return language.pick("Ruošiama telefono atmintis", "Preparing the phone's memory")
         case .reading(.core): return language.pick("Skaitoma pagrindinė sistema", "Reading the main system")
         case .reading(.rofs2): return language.pick("Skaitomas kalbų paketas", "Reading the language pack")

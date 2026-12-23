@@ -226,6 +226,36 @@ final class ImportTests: XCTestCase {
         try Data("<Name>RM645_071.005_prd.core.fpsx</Name><Name>rm645_071.005_02.01_B_prd.rofs2.fpsx</Name>".utf8)
             .write(to: folder.appendingPathComponent("a.vpl"))
         XCTAssertEqual(try Scanner.firmware(in: [folder])[0].files.map { $0.file.size }, [9000, 11150])
+        try Data("<Name>rm645_071.005_01.01_A_prd.rofs2.fpsx</Name>".utf8).write(to: folder.appendingPathComponent("b.vpl"))
+        XCTAssertEqual(try Scanner.firmware(in: [folder])[0].variants.count, 2)              // the lists do not agree
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("b.vpl"))
+
+        // Cancel works while the stream is only unpacked to get to a file.
+        let chosen = try Scanner.firmware(in: [folder])[0]
+        guard case .dpc(let archive, let entry) = chosen.files[1].file.place else { return XCTFail() }
+        var skipped = 0
+        archive.skipped = { skipped += $0 }
+        XCTAssertEqual(try content(chosen.files[1].file, step: 5000).count, 11150)
+        XCTAssertEqual(skipped, Int(entry.offset))
+        archive.skipped = { _ in throw ImportError.cancelled }
+        XCTAssertEqual(error { _ = try content(chosen.files[1].file, step: 5000) }, .cancelled)
+
+        // The same firmware unpacked next to it, or in a folder of its own, is taken instead of a .dpc that is not clear.
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("a.vpl"))
+        for place in ["", "unpacked/"] {
+            let copy = try makeFirmware(place.isEmpty ? "." : "unpacked")
+            let found = try Scanner.firmware(in: [folder])
+            XCTAssertEqual(found.count, 1)
+            XCTAssertEqual(found[0].files.map { $0.file.path }, ["rm645_071.005_prd.core.fpsx", "rm645_071.005_02.01_X_prd.rofs2.fpsx"].map { place + $0 })
+            for name in try FileManager.default.contentsOfDirectory(atPath: copy.path) where name.hasSuffix(".fpsx") {
+                try FileManager.default.removeItem(at: copy.appendingPathComponent(name))
+            }
+        }
+
+        // The list next to a damaged .dpc does not hide what is wrong.
+        try Data("<Name>x</Name>".utf8).write(to: folder.appendingPathComponent("a.vpl"))
+        try Data(dpc[..<60]).write(to: url)
+        XCTAssertEqual(error { _ = try Scanner.firmware(in: [folder]) }, .damaged("compressed_files.dpc"))
         try FileManager.default.removeItem(at: folder.appendingPathComponent("a.vpl"))
 
         // Damage must give an error or other bytes, never a crash.

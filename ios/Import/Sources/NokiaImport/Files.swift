@@ -319,6 +319,9 @@ final class Dpc {
     let file: SourceFile
     let entries: [Entry]
     private var stream: Stream?
+    /// Called with the size of every piece that is unpacked only to get past it; may throw to stop
+    var skipped: (Int) throws -> Void = { _ in }
+    var position: Int64 { stream?.position ?? 0 }
 
     init(_ file: SourceFile) throws {
         self.file = file
@@ -354,7 +357,11 @@ final class Dpc {
         }
         let stream = stream!
         do {
-            while stream.position < offset { try stream.read(nil, Int(min(offset - stream.position, 1 << 24))) }
+            while stream.position < offset {
+                let count = Int(min(offset - stream.position, 1 << 20))
+                try stream.read(nil, count)
+                try skipped(count)
+            }
             try stream.read(buffer.baseAddress!, buffer.count)
         } catch {
             self.stream = nil

@@ -12,6 +12,7 @@ extension PhoneStore {
     func importFirmware(from url: URL, progress: @escaping (ImportProgress) -> Void, isCancelled: @escaping () -> Bool) throws {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
+        progress(ImportProgress(stage: .searching, fraction: 0))
         let packages = try Scanner.firmware(in: [url], isCancelled: isCancelled)
         // the package for this phone, if there are several; one that does not say its model is taken as this phone
         guard let package = packages.first(where: { $0.model == phone.importModel }) ?? packages.first(where: { $0.model == nil && $0.rm == nil }) else {

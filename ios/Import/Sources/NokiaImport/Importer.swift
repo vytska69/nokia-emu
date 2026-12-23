@@ -56,7 +56,16 @@ public struct Importer {
         }
 
         // Unpacking weighs most: erased flash counts for a quarter of its size.
-        let total = Double(package.size) + Double(Flash.fileSize) / 4 + 16e6
+        // So does getting past the files that come before in a .dpc.
+        var positions: [ObjectIdentifier: Int64] = [:], skips: Int64 = 0, dpcs: [Dpc] = []
+        for (_, file) in package.files {
+            guard case .dpc(let dpc, let entry) = file.place else { continue }
+            if positions[ObjectIdentifier(dpc)] == nil { dpcs.append(dpc) }
+            let position = positions[ObjectIdentifier(dpc)] ?? dpc.position
+            skips += position > entry.offset ? entry.offset : entry.offset - position
+            positions[ObjectIdentifier(dpc)] = entry.offset + entry.size
+        }
+        let total = Double(package.size + skips) + Double(Flash.fileSize) / 4 + 16e6
         var done = 0.0, stage = ImportProgress.Stage.erasing, shown = -1
         func advance(_ bytes: Double) throws {
             if isCancelled() { throw ImportError.cancelled }
@@ -73,6 +82,8 @@ public struct Importer {
             try advance(0)
         }
 
+        for dpc in dpcs { dpc.skipped = { try advance(Double($0)) } }
+        defer { for dpc in dpcs { dpc.skipped = { _ in } } }
         do {
             try enter(.erasing)
             let flash = try Flash(creating: temporary[2]) { try advance(Double($0) / 4) }
@@ -90,7 +101,7 @@ public struct Importer {
                     if part == .core { partitions = try Partition.table(from: reader.header, file: file.name) }
                 } catch ImportError.damaged(let name) {
                     // libarchive unpacks some .rar files wrongly: the file itself may be good.
-                    if case .archive(let url, _) = file.place { throw ImportError.archiveUnsupported(url.lastPathComponent) }
+                    if let url = file.archive { throw ImportError.archiveUnsupported(url.lastPathComponent) }
                     throw ImportError.damaged(name)
                 }
                 if part == .core {

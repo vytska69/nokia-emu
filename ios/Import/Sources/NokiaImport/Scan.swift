@@ -30,8 +30,18 @@ public struct SourceFile {
     let encrypted: Bool
 
     public var name: String { path.split(separator: "/").last.map(String.init) ?? path }
+    var isInDpc: Bool { if case .dpc = place { return true } else { return false } }
     var isDpc: Bool { path.lowercased().hasSuffix(".dpc") }
     var folder: String { path.split(separator: "/").dropLast().joined(separator: "/") }
+
+    /// The .rar or .7z it is in, directly or in a .dpc
+    var archive: URL? {
+        switch place {
+        case .archive(let url, _): return url
+        case .dpc(let dpc, _): return dpc.file.archive
+        default: return nil
+        }
+    }
 
     func source() throws -> ByteSource {
         if encrypted { throw ImportError.archiveEncrypted(name) }
@@ -58,10 +68,13 @@ public struct FirmwarePackage {
     /// Without these the phone does not start.
     public var missing: [FirmwarePart] { [.core, .rofs2].filter { part in !files.contains { $0.part == part } } }
     public var core: SourceFile? { files.first { $0.part == .core }?.file }
-    /// Language files of several regions with nothing that says which one to take.
+    /// Files of several regions or operators for the same place, with nothing that says which one to take.
     var variants: [String] {
-        let names = files.filter { $0.part == .rofs2 }.map { $0.file.name }
-        return names.count > 1 ? names : []
+        for part in [FirmwarePart.rofs2, .rofs3] {
+            let names = files.filter { $0.part == part }.map { $0.file.name }
+            if names.count > 1 { return names }
+        }
+        return []
     }
     var size: Int64 { files.reduce(0) { $0 + $1.file.size } }
 }
@@ -71,16 +84,18 @@ public enum Scanner {
     /// .fpsx files themselves. The most complete copy of each firmware comes first; never empty.
     public static func firmware(in urls: [URL], isCancelled: () -> Bool = { false }) throws -> [FirmwarePackage] {
         let all = try files(in: urls, extensions: ["fpsx", "dpc", "vpl"], isCancelled: isCancelled)
-        var groups: [(folder: String, files: [(part: FirmwarePart, file: SourceFile)])] = []
+        var groups: [(folder: String, dpc: ObjectIdentifier?, files: [(part: FirmwarePart, file: SourceFile)])] = []
         var lists: [(folder: String, file: SourceFile)] = []
         for (container, file) in all {
             if file.path.lowercased().hasSuffix(".vpl") { lists.append(("\(container)/\(file.folder)", file)) }
             guard file.path.lowercased().hasSuffix(".fpsx"), let part = part(of: file.name) else { continue }
             let folder = "\(container)/\(file.folder)"
-            if let i = groups.firstIndex(where: { $0.folder == folder }) {
+            var dpc: ObjectIdentifier?                                                    // each .dpc is a set of its own, apart from files unpacked next to it
+            if case .dpc(let archive, _) = file.place { dpc = ObjectIdentifier(archive) }
+            if let i = groups.firstIndex(where: { $0.folder == folder && $0.dpc == dpc }) {
                 groups[i].files.append((part, file))
             } else {
-                groups.append((folder, [(part, file)]))
+                groups.append((folder, dpc, [(part, file)]))
             }
         }
         let everything = groups.flatMap { $0.files }
@@ -98,12 +113,13 @@ public enum Scanner {
                 if !parts.contains(where: { $0.part == .rofs2 }), everything.filter({ $0.part == .core }).count == 1 {
                     parts = everything.filter { $0.part != .core }                        // each file in a folder of its own
                 }
-                parts = variant(parts, lists: lists.filter { $0.folder == group.folder }.map { $0.file })
+                parts = try variant(parts, lists: lists.filter { $0.folder == group.folder }.map { $0.file }, isCancelled: isCancelled)
                 packages.append(package([core] + parts, rm: rm ?? parts.lazy.compactMap { identity($0.file.name).rm }.first, version: version))
             }
         }
         if packages.isEmpty { throw ImportError.missingPart(.core) }
         let ranked = packages.enumerated().sorted {
+            if $0.element.usable != $1.element.usable { return $0.element.usable }
             let a = $0.element.kinds, b = $1.element.kinds
             return a != b ? a > b : $0.offset < $1.offset
         }.map { $0.element }
@@ -118,16 +134,47 @@ public enum Scanner {
 
     /// Nokia's packages hold the language files of several regions, all for the same place in the flash memory. The product's list (.vpl)
     /// says which of them belong to it.
-    private static func variant(_ parts: [(part: FirmwarePart, file: SourceFile)], lists: [SourceFile]) -> [(part: FirmwarePart, file: SourceFile)] {
+    private static func variant(_ parts: [(part: FirmwarePart, file: SourceFile)], lists: [SourceFile],
+                                isCancelled: () -> Bool) throws -> [(part: FirmwarePart, file: SourceFile)] {
         guard Set(parts.map { $0.part }).count < parts.count else { return parts }
-        for list in lists.sorted(by: { $0.name < $1.name }) where list.size < 1 << 20 {
-            var bytes = [UInt8](repeating: 0, count: Int(list.size))
-            guard let source = try? list.source(), (try? bytes.withUnsafeMutableBytes { try source.read(into: $0) }) == bytes.count else { continue }
-            let names = Set(String(decoding: bytes, as: UTF8.self).lowercased().components(separatedBy: CharacterSet(charactersIn: "<>")))
-            let chosen = parts.filter { names.contains($0.file.name.lowercased()) }
-            if chosen.contains(where: { $0.part == .rofs2 }) { return chosen }
+        func kinds(_ files: [(part: FirmwarePart, file: SourceFile)]) -> Int { Set(files.map { $0.part }).count }
+        // Those in a .dpc only when no other helps: getting to them can mean unpacking all of it.
+        for lists in [lists.filter { !$0.isInDpc }, lists.filter { $0.isInDpc }] {
+            var choices: [[(part: FirmwarePart, file: SourceFile)]] = []
+            for list in lists where list.size < 1 << 20 {
+                guard let text = try text(of: list, isCancelled: isCancelled) else { continue }
+                let names = Set(text.lowercased().components(separatedBy: CharacterSet(charactersIn: "<>")))
+                let chosen = parts.filter { names.contains($0.file.name.lowercased()) }
+                if chosen.contains(where: { $0.part == .rofs2 }) { choices.append(chosen) }
+            }
+            // The lists of several products must agree, or it would be a guess.
+            let best = choices.map(kinds).max() ?? 0
+            choices = choices.filter { kinds($0) == best }
+            if let first = choices.first {
+                return choices.allSatisfy { $0.map { $0.file.path } == first.map { $0.file.path } } ? first : parts
+            }
         }
         return parts
+    }
+
+    /// nil when the file cannot be read
+    private static func text(of file: SourceFile, isCancelled: () -> Bool) throws -> String? {
+        var bytes = [UInt8](repeating: 0, count: Int(file.size))
+        do {
+            let count = try withoutActuallyEscaping(isCancelled) { isCancelled -> Int in
+                var dpc: Dpc?
+                if case .dpc(let place, _) = file.place { dpc = place }
+                dpc?.skipped = { _ in if isCancelled() { throw ImportError.cancelled } }
+                defer { dpc?.skipped = { _ in } }
+                let source = try file.source()
+                return try bytes.withUnsafeMutableBytes { try source.read(into: $0) }
+            }
+            return count == bytes.count ? String(decoding: bytes, as: UTF8.self) : nil
+        } catch ImportError.cancelled {
+            throw ImportError.cancelled
+        } catch {
+            return nil
+        }
     }
 
     private static func package(_ files: [(part: FirmwarePart, file: SourceFile)], rm: String?, version: String?) -> FirmwarePackage {
@@ -237,10 +284,11 @@ public enum Scanner {
                     found.append((container, SourceFile(path: path, size: entry.size, place: .dpc(dpc, entry), encrypted: false)))
                 }
             } catch let error as ImportError {
+                if case .damaged = error, let url = file.archive { failure = failure ?? .archiveUnsupported(url.lastPathComponent) }
                 failure = failure ?? error
             }
         }
-        if found.isEmpty, let failure { throw failure }
+        if !found.contains(where: { !$0.1.path.lowercased().hasSuffix(".vpl") }), let failure { throw failure }
         return found
     }
 
@@ -254,5 +302,6 @@ public enum Scanner {
 }
 
 private extension FirmwarePackage {
+    var usable: Bool { missing.isEmpty && variants.isEmpty }
     var kinds: Int { Set(files.map { $0.part }).count }
 }
