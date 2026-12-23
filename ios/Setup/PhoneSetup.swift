@@ -1,0 +1,380 @@
+import Foundation
+
+/// A sentence for the user in both languages of the app.
+public struct SetupMessage: Equatable {
+    public let lt: String, en: String
+    public init(_ lt: String, _ en: String) { (self.lt, self.en) = (lt, en) }
+}
+
+public enum SetupError: Error {
+    case cancelled
+    /// What did not work, and what the phone's screen says.
+    case stuck(SetupMessage, screen: String)
+}
+
+/// Prepares a new phone up to a speaking screen reader, with its keys only and by reading its screen, as a person would.
+public final class PhoneSetup {
+    public struct Plan {
+        /// Names of the packages on the memory card. Without them only the phone itself is set up.
+        public var voice: String?, reader: String?
+        /// What the user's clock says.
+        public var now = Date()
+        /// The certificate of the package is valid in these years only. The phone's date is put there for the installation, openly and by
+        /// the phone's own date setting, and is put right afterwards.
+        public var packageYears = 2014...2022
+        public init() {}
+    }
+    enum Direction { case down, up }
+
+    let hands: PhoneHands
+    let plan: Plan
+    let tell: (SetupMessage) -> Void
+    public var trace: (String) -> Void = { _ in }
+    private var calendar: Calendar = { var c = Calendar(identifier: .gregorian); c.timeZone = .current; return c }()
+    /// The date that the date question gets; changes during the setup.
+    private var wanted: Date
+
+    public init(hands: PhoneHands, plan: Plan, tell: @escaping (SetupMessage) -> Void) {
+        (self.hands, self.plan, self.tell) = (hands, plan, tell)
+        wanted = plan.now
+        if plan.reader != nil { wanted = installationDate }
+    }
+
+    /// Today's day and month in the last year in which the package can be installed.
+    var installationDate: Date {
+        let year = calendar.component(.year, from: plan.now)
+        if plan.packageYears.contains(year) { return plan.now }
+        var d = calendar.dateComponents([.month, .day, .hour, .minute], from: plan.now)
+        d.year = plan.packageYears.upperBound
+        if d.month == 2, d.day == 29 { d.day = 28 }
+        return calendar.date(from: d) ?? plan.now
+    }
+
+    // MARK: words of the phone, Lithuanian and English
+
+    enum Words {
+        static let region = ["Rinkitės dabart. regioną", "Select current region"]
+        static let lithuania = ["Lietuva", "Lithuania"]
+        static let date = ["Data:", "Date:"]
+        static let time = ["Laikas:", "Time:"]
+        static let language = ["Naudoti:", "Use:"]
+        static let lithuanian = ["Lietuvių"]
+        static let restart = ["Phone needs to be", "Reikia iš naujo", "iš naujo įjungti"]
+        static let enhancement = ["Rinkitės priedą", "Select enhancement"]
+        static let emergency = ["emergency call", "emergency internet call", "internet call note", "pagalbos skamb", "avarin"]
+        static let menu = ["Meniu", "Menu"]
+        static let applications = ["Programos", "Applications"]
+        static let clock = ["Laikrodis", "Clock"]
+        static let settings = ["Parametrai", "Settings"]
+        static let dateAndTime = ["Data ir laikas", "Date and time", "Date & time"]
+        static let dateRow = ["Data", "Date"]
+        static let office = ["Raštinė", "Office"]
+        static let fileManager = ["Fail. tvark.", "File mgr.", "File manager"]
+        static let card = ["NO NAME", "Atminties kort.", "Atminties kortelė", "Memory card"]
+        static let warning = ["Perspėj. apie saugumą", "Security warning"]
+        static let agree = ["Taip", "Yes", "Tęsti", "Continue", "Rinktis", "Select", "Gerai", "OK", "Sutikti", "Accept", "Agree"]
+        static let options = ["Funkcijos", "Options"]
+        static let close = ["Uždaryti", "Close"]
+        static let refused = ["sertifikat", "certificate", "Negalima", "Unable", "nepavyko", "failed", "Expired", "nesuderinam", "not supported"]
+        static let no = ["No thanks", "Ne, ačiū"]
+    }
+
+    // MARK: the run
+
+    public func run() throws {
+        tell(SetupMessage("Telefonas įsijungia. Pirmą kartą tai trunka ilgiau.", "The phone is starting. The first time takes longer."))
+        try reachIdle()
+        tell(SetupMessage("Telefonas įjungtas ir paruoštas.", "The phone is on and ready."))
+    }
+
+    func check() throws { if hands.isCancelled() { throw SetupError.cancelled } }
+
+    func fail(_ lt: String, _ en: String, _ s: Screen) -> SetupError { .stuck(SetupMessage(lt, en), screen: s.spoken) }
+
+    /// Answers whatever the phone asks until the idle screen stands there.
+    func reachIdle(limit: Double = 300, quiet: Double = 12) throws {
+        let end = hands.now() + limit * hands.pace
+        var unknown = 0, last: [String] = [], idleSince: Double?
+        while hands.now() < end {
+            try check()
+            let s = hands.still()
+            if isIdle(s) {
+                // after a start more questions come up over the idle screen, some seconds apart
+                if idleSince == nil { idleSince = hands.now() }
+                if hands.now() - idleSince! > quiet * hands.pace { return }
+                hands.pause(0.3)
+                continue
+            }
+            idleSince = nil
+            if try answer(s) { unknown = 0; continue }
+            hands.pause(0.5)
+            // the start-up animation and the notes that go away by themselves have no names on the selection keys
+            guard s.softKeys.left != nil || s.softKeys.right != nil else { continue }
+            unknown = s.signature == last ? unknown + 1 : 0
+            last = s.signature
+            if unknown == 12 {
+                trace("unknown: " + s.spoken)
+                hands.press("f2")
+            } else if unknown > 24 { break }
+        }
+        throw fail("Telefonas nepasiekė pradinio ekrano.", "The phone did not reach its idle screen.", hands.still())
+    }
+
+    func isIdle(_ s: Screen) -> Bool {
+        guard let left = s.softKeys.left, Words.menu.contains(left), s.title.map({ !Words.menu.contains($0) }) ?? true else { return false }
+        return s.softKeys.right != nil
+    }
+
+    /// The questions that can come at any time. False when this is none of them.
+    func answer(_ s: Screen) throws -> Bool {
+        if s.contains(Words.region) {
+            tell(SetupMessage("Pasirenkamas regionas: Lietuva.", "Choosing the region: Lithuania."))
+            // the list has a search field: three times key 5 is L; the arrows do it alone when that went wrong
+            for _ in 0..<3 { hands.press("5") }
+            if hands.wait(12, for: { $0.highlighted?.text.hasPrefix("L") ?? false }) == nil { hands.press("backspace") }
+            _ = try choose(Words.lithuania)
+            try confirm("f1", gone: Words.region)
+        } else if s.contains(Words.date) {
+            try setDate(s)
+        } else if s.contains(Words.time) {
+            try setTime(s)
+        } else if s.contains(Words.restart) {
+            tell(SetupMessage("Telefonas įsijungia iš naujo.", "The phone restarts."))
+            try confirm("f1", gone: Words.restart)
+        } else if s.contains(Words.language), s.body.contains(where: { Words.lithuanian.contains($0.text) }) || s.contains(["English"]) {
+            tell(SetupMessage("Pasirenkama lietuvių kalba.", "Choosing the Lithuanian language."))
+            _ = try choose(Words.lithuanian)
+            try confirm("f1", gone: ["English"])
+        } else if s.contains(Words.enhancement) {
+            try confirm("f1", gone: Words.enhancement)
+        } else if s.contains(Words.emergency), s.softKeys.left != nil {
+            _ = hands.pressAndWait("f1", limit: 20)
+        } else if let right = s.softKeys.right, Words.no.contains(right) {
+            _ = hands.pressAndWait("f2", limit: 20)
+        } else { return false }
+        return true
+    }
+
+    /// Presses a key until the dialog with these words has gone. The phone may be busy and answer late, so it is pressed again only
+    /// after a long wait.
+    func confirm(_ key: String, gone words: [String]) throws {
+        for _ in 0..<3 {
+            try check()
+            trace("press \(key)")
+            hands.press(key)
+            if hands.wait(25, for: { !$0.contains(words) }) != nil { return }
+        }
+        throw fail("Telefonas neatsako į mygtuką.", "The phone does not answer to a key.", hands.still())
+    }
+
+    // MARK: lists and menus
+
+    static func same(_ shown: String, _ name: String) -> Bool {
+        let a = shown.trimmingCharacters(in: .whitespaces).lowercased(), b = name.lowercased()
+        if a == b { return true }
+        guard a.hasSuffix("…"), a.count > 4 else { return false }
+        return b.hasPrefix(a.dropLast().trimmingCharacters(in: .whitespaces))
+    }
+    static func same(_ shown: String, _ names: [String]) -> Bool { names.contains { same(shown, $0) } }
+
+    /// Moves the highlight to one of these names, in a list or in a menu of icons. Scrolls as long as new rows come.
+    @discardableResult
+    func choose(_ names: [String], _ direction: Direction = .down, limit: Int = 90) throws -> Screen {
+        let forth = direction == .down ? "down" : "up"
+        var s = hands.still(), first: String?, moved = 0, jumped = false, blind = 0
+        for _ in 0..<limit {
+            try check()
+            guard let at = s.highlighted else {
+                hands.pause(0.3)
+                s = hands.still()
+                if s.highlighted == nil { hands.press(forth); s = hands.still(1); blind += 1 }
+                if blind > 8 { break }
+                continue
+            }
+            if PhoneSetup.same(at.text, names) { return s }
+            if let target = s.body.first(where: { $0.frame.y > 40 && PhoneSetup.same($0.text, names) }) {      // not the title
+                let dy = middle(target).y - middle(at).y, dx = middle(target).x - middle(at).x
+                if abs(dy) > 8 {
+                    // the first time over all the rows between at once, then one by one: entries may have two lines
+                    let low = min(at.frame.y, target.frame.y) + 8, high = max(at.frame.y, target.frame.y) - 8
+                    let between = low < high ? Set(s.body.filter { (low...high).contains($0.frame.y) && abs($0.frame.x - at.frame.x) < 12 }.map { $0.frame.y }).count : 0
+                    s = move(dy > 0 ? "down" : "up", jumped || abs(dx) > 60 ? 1 : 1 + between, from: s)
+                    jumped = true
+                } else { s = move(dx > 0 ? "right" : "left", 1, from: s) }
+                continue
+            }
+            // not on this page: to the last row that is visible, and one more
+            if first == nil { first = at.text } else if moved > 4, at.text == first { break }
+            // (a whole page: what was scrolled past last is then still on the screen); in a menu of icons one row
+            let column = Set(s.body.filter { abs($0.frame.x - at.frame.x) < 12 && $0.frame.y > 40 }.map { $0.frame.y })
+            let icons = s.body.contains { abs($0.frame.y - at.frame.y) < 5 && abs(middle($0).x - middle(at).x) > 50 }
+            s = move(forth, icons ? 1 : max(1, min(column.count - 1, 5)), from: s)
+            moved += 1
+        }
+        throw fail("Sąraše nerasta: \(names[0]).", "Not found in the list: \(names[0]).", hands.still())
+    }
+
+    // MARK: getting about
+
+    /// To the idle screen from anywhere, with the right selection key (back, close, cancel): the menu key would only hide an application,
+    /// which then comes up again in the middle of what it did.
+    func goIdle() throws {
+        for _ in 0..<20 {
+            try check()
+            let s = hands.still()
+            if isIdle(s) { return }
+            trace("to idle from: \(s.title ?? "-")")
+            if try answer(s) { continue }
+            if s.softKeys.right == nil || hands.pressAndWait("f2", limit: 12) == nil { hands.pressAndWait("home", limit: 12) }
+        }
+        throw fail("Nepavyko grįžti į pradinį ekraną.", "Could not go back to the idle screen.", hands.still())
+    }
+
+    func isMenu(_ s: Screen) -> Bool { s.title.map { Words.menu.contains($0) } ?? false }
+
+    func openMenu() throws {
+        for _ in 0..<4 {
+            try goIdle()
+            hands.press("home")
+            if hands.wait(20, for: isMenu) != nil, isMenu(hands.still()) { return }
+        }
+        throw fail("Nepavyko atidaryti meniu.", "Could not open the menu.", hands.still())
+    }
+
+    /// Selects an entry and opens it; ready when the screen has another title or other contents.
+    @discardableResult
+    func open(_ names: [String], limit: Double = 30) throws -> Screen {
+        for _ in 0..<3 {
+            let s = try choose(names)
+            hands.press("ret")
+            if hands.wait(limit, for: { $0.title != s.title || $0.body.first?.text != s.body.first?.text }) != nil { return hands.still(1, limit: 15) }
+        }
+        throw fail("Neatsidaro: \(names[0]).", "Does not open: \(names[0]).", hands.still())
+    }
+
+    /// Sets the date in the clock application.
+    func setClock(to date: Date) throws {
+        wanted = date
+        try openMenu()
+        try open(Words.applications)
+        try open(Words.clock)
+        for _ in 0..<3 where !Words.dateAndTime.contains(hands.still().title ?? "") {
+            hands.press("f1")
+            if hands.wait(15, for: { s in s.body.contains { PhoneSetup.same($0.text, Words.settings) } }) != nil { break }
+        }
+        if !Words.dateAndTime.contains(hands.still().title ?? "") { try open(Words.settings) }
+        try choose(Words.dateRow)
+        hands.press("ret")
+        guard hands.wait(20, for: { self.fields($0, below: Words.date)?.count == 3 }) != nil else { throw fail("Datos pakeisti nepavyko.", "Could not change the date.", hands.still()) }
+        try setDate(hands.still())
+        try goIdle()
+    }
+
+    /// File manager, memory card.
+    func openCard() throws {
+        try openMenu()
+        try open(Words.applications)
+        try open(Words.office)
+        try open(Words.fileManager)
+        if !Words.card.contains(hands.still().title ?? "") { try open(Words.card) }
+    }
+
+    /// Installs a package from the memory card with the phone's own installer. Its warnings are passed on to the user.
+    func install(_ name: String, called: SetupMessage) throws {
+        tell(called)
+        try openCard()
+        let list = try choose([name])
+        hands.press("ret")
+        guard hands.wait(60, for: { $0.signature != list.signature }) != nil else { throw fail("Diegimas neprasideda.", "The installation does not start.", hands.still()) }
+        let end = hands.now() + 900 * hands.pace
+        var asked = 0, tries = 0, warned = false
+        while hands.now() < end {
+            try check()
+            let s = hands.still(0.5, limit: 4)
+            guard let left = s.softKeys.left else { hands.pause(0.5); continue }                // preparing, copying
+            if Words.options.contains(left) {
+                if s.contains(Words.refused), Words.close.contains(s.softKeys.right ?? "") { hands.pressAndWait("f2"); continue }      // the details of a warning
+                if asked > 0, Words.card.contains(s.title ?? "") { trace("installed after \(asked) questions"); return }
+                hands.pause(0.5)
+                continue
+            }
+            guard Words.agree.contains(left) else { hands.pause(0.5); continue }
+            let note = question(s)
+            trace("asked: \(note)")
+            if s.contains(Words.warning) {
+                if !warned { tell(SetupMessage("Telefonas įspėja: \(note) Diegiama toliau, nes tai jūsų pasirinktas failas.", "The phone warns: \(note) Going on, because you chose this file.")) }
+                warned = true
+            } else if s.contains(Words.refused) {
+                throw fail("Telefonas neįdiegė programos \(name).", "The phone did not install \(name).", s)
+            }
+            if hands.pressAndWait("f1", limit: 6) == nil {
+                // the installer sometimes does not take a key in a new dialog
+                tries += 1
+                if tries > 12 { throw fail("Telefonas neatsako į mygtuką.", "The phone does not answer to a key.", s) }
+            } else { asked += 1; tries = 0 }
+        }
+        throw fail("Diegimas nesibaigė.", "The installation did not end.", hands.still())
+    }
+
+    /// The text of the dialog at the bottom, without the list behind it.
+    private func question(_ s: Screen) -> String {
+        let head = s.body.last { l in l.text.hasSuffix(":") && l.fontSize >= 17 }?.frame.y ?? 100
+        return s.body.filter { $0.frame.y >= head }.map { $0.text }.joined(separator: " ")
+    }
+
+    private func middle(_ l: Line) -> (x: Int, y: Int) { (l.frame.x + l.frame.width / 2, l.frame.y + l.frame.height / 2) }
+
+    private func move(_ key: String, _ times: Int, from s: Screen) -> Screen {
+        trace("move \(key) \(times) from \(s.highlighted?.text ?? "-")")
+        for _ in 0..<times { hands.press(key) }
+        // the highlight must have moved; when the phone is busy that comes late
+        _ = hands.wait(15) { $0.signature != s.signature }
+        return hands.still(times > 1 ? 0.8 : 0.4)
+    }
+
+    // MARK: date and time
+
+    /// The fields of a date or time editor, for example 2010 -10 -12 or 03 /06 /2011, as numbers from left to right.
+    func fields(_ s: Screen, below words: [String]) -> [Int]? {
+        guard let label = s.body.first(where: { l in words.contains { l.text.hasPrefix($0) } }) else { return nil }
+        let text = s.body.filter { $0.frame.y > label.frame.y + 10 }.map { $0.text }.joined(separator: " ")
+        let numbers = text.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        return numbers.isEmpty ? nil : numbers
+    }
+
+    func setDate(_ s: Screen) throws {
+        let d = calendar.dateComponents([.year, .month, .day], from: wanted)
+        guard let old = fields(s, below: Words.date), old.count == 3 else { hands.pause(0.5); return }
+        tell(SetupMessage(String(format: "Nustatoma data: %04d-%02d-%02d.", d.year!, d.month!, d.day!), String(format: "Setting the date: %04d-%02d-%02d.", d.year!, d.month!, d.day!)))
+        let yearFirst = old[0] > 31
+        try enter(yearFirst ? [(d.year!, 4), (d.month!, 2), (d.day!, 2)] : [(d.day!, 2), (d.month!, 2), (d.year!, 4)], Words.date)
+        try confirm("f1", gone: Words.date)
+    }
+
+    func setTime(_ s: Screen) throws {
+        let now = calendar.dateComponents([.hour, .minute], from: Date())
+        guard let old = fields(s, below: Words.time), old.count == 2 else { hands.pause(0.5); return }
+        let text = s.body.map { $0.text }.joined(separator: " ").lowercased()
+        let twelve = text.contains(" am") || text.contains(" pm")
+        let hour = twelve ? (now.hour! + 11) % 12 + 1 : now.hour!
+        tell(SetupMessage(String(format: "Nustatomas laikas: %02d:%02d.", now.hour!, now.minute!), String(format: "Setting the time: %02d:%02d.", now.hour!, now.minute!)))
+        try enter([(hour, 2), (now.minute!, 2)], Words.time)
+        if twelve, let t = hands.still().body.map({ $0.text }).joined(separator: " ").lowercased() as String?, t.contains(" pm") != (now.hour! >= 12) {
+            _ = hands.pressAndWait("kp_multiply", limit: 10)
+        }
+        try confirm("f1", gone: Words.time)
+    }
+
+    /// Types the numbers and compares what the phone shows. The editor goes to the next field by itself after the last digit of one.
+    func enter(_ numbers: [(value: Int, digits: Int)], _ words: [String]) throws {
+        for _ in 0..<3 {
+            try check()
+            for n in numbers { for c in String(format: "%0\(n.digits)d", n.value) { hands.press(String(c)) } }
+            if hands.wait(15, for: { self.fields($0, below: words) == numbers.map { $0.value } }) != nil { return }
+            trace("typed wrong: \(hands.read().spoken)")
+            for _ in 0..<3 { hands.press("left") }
+            _ = hands.still(1)
+        }
+        throw fail("Datos ar laiko įvesti nepavyko.", "The date or time could not be entered.", hands.still())
+    }
+}

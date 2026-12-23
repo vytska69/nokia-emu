@@ -1,0 +1,243 @@
+Subject: the phone as a library: sound back end, messages, prepared memory for code
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/audio/audio.c b/audio/audio.c
+index af0ae33..56dd9d7 100644
+--- a/audio/audio.c
++++ b/audio/audio.c
+@@ -2003,6 +2003,14 @@ void audio_create_pdos(Audiodev *dev)
+         break
+ 
+         CASE(NONE, none, );
++    case AUDIODEV_DRIVER_NOKIA:
++        dev->u.nokia.in = dev->u.nokia.in ?: g_new0(AudiodevPerDirectionOptions, 1);
++        dev->u.nokia.out = dev->u.nokia.out ?: g_new0(AudiodevPerDirectionOptions, 1);
++        if (!dev->u.nokia.out->has_frequency) {
++            dev->u.nokia.out->has_frequency = true;
++            dev->u.nokia.out->frequency = 48000;       /* what the phones of today play without conversion */
++        }
++        break;
+ #ifdef CONFIG_AUDIO_ALSA
+         CASE(ALSA, alsa, Alsa);
+ #endif
+diff --git a/audio/audio_template.h b/audio/audio_template.h
+index 7ccfec0..7bc6fb3 100644
+--- a/audio/audio_template.h
++++ b/audio/audio_template.h
+@@ -340,6 +340,8 @@ AudiodevPerDirectionOptions *glue(audio_get_pdo_, TYPE)(Audiodev *dev)
+     switch (dev->driver) {
+     case AUDIODEV_DRIVER_NONE:
+         return dev->u.none.TYPE;
++    case AUDIODEV_DRIVER_NOKIA:
++        return dev->u.nokia.TYPE;
+ #ifdef CONFIG_AUDIO_ALSA
+     case AUDIODEV_DRIVER_ALSA:
+         return qapi_AudiodevAlsaPerDirectionOptions_base(dev->u.alsa.TYPE);
+diff --git a/audio/meson.build b/audio/meson.build
+index 59f0a43..eb1e63b 100644
+--- a/audio/meson.build
++++ b/audio/meson.build
+@@ -3,6 +3,7 @@ system_ss.add(files(
+   'audio-hmp-cmds.c',
+   'mixeng.c',
+   'noaudio.c',
++  'nokiaaudio.c',
+   'wavaudio.c',
+   'wavcapture.c',
+ ))
+diff --git a/include/tcg/tcg-apple-jit.h b/include/tcg/tcg-apple-jit.h
+index 7f25dab..88a9244 100644
+--- a/include/tcg/tcg-apple-jit.h
++++ b/include/tcg/tcg-apple-jit.h
+@@ -83,16 +83,19 @@ static __attribute__((__always_inline__)) void jit_write_protect(int enabled)
+ 
+ #endif
+ 
++extern uintptr_t tcg_splitwx_diff;
++
++/* Code with two mappings (split W^X) is not MAP_JIT memory: nothing to switch */
+ static inline void qemu_thread_jit_execute(void)
+ {
+-    if (jit_write_protect_supported()) {
++    if (!tcg_splitwx_diff && jit_write_protect_supported()) {
+         jit_write_protect(true);
+     }
+ }
+ 
+ static inline void qemu_thread_jit_write(void)
+ {
+-    if (jit_write_protect_supported()) {
++    if (!tcg_splitwx_diff && jit_write_protect_supported()) {
+         jit_write_protect(false);
+     }
+ }
+diff --git a/meson.build b/meson.build
+index 071b04e..3027333 100644
+--- a/meson.build
++++ b/meson.build
+@@ -684,7 +684,9 @@ hardening_flags = [
+ #
+ # NB2: This clashes with the "retguard" extension of OpenBSD's Clang
+ # https://gitlab.com/qemu-project/qemu/-/issues/2278
+-if host_os != 'openbsd' and \
++if get_option('shared_lib')
++  hardening_flags = []    # the library runs one phone, not foreign machines: speed first
++elif host_os != 'openbsd' and \
+    cc.compiles('extern struct { void (*cb)(void); } s; void f(void) { s.cb(); }',
+                name: '-fzero-call-used-regs=used-gpr',
+                args: ['-O2', '-fzero-call-used-regs=used-gpr'])
+diff --git a/monitor/monitor.c b/monitor/monitor.c
+index 56786c0..be51ee3 100644
+--- a/monitor/monitor.c
++++ b/monitor/monitor.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "ui/nokia_ui.h"
+ #include "monitor-internal.h"
+ #include "qapi/error.h"
+ #include "qapi/opts-visitor.h"
+@@ -278,6 +279,14 @@ int error_vprintf(const char *fmt, va_list ap)
+     if (cur_mon && !monitor_cur_is_qmp()) {
+         return monitor_vprintf(cur_mon, fmt, ap);
+     }
++#ifdef CONFIG_SHARED_LIBRARY_BUILD
++    char text[512];
++    va_list again;
++    va_copy(again, ap);
++    vsnprintf(text, sizeof(text), fmt, again);
++    va_end(again);
++    nokia_error_text(text);            /* the program that has QEMU inside shows it */
++#endif
+     return vfprintf(stderr, fmt, ap);
+ }
+ 
+diff --git a/qapi/audio.json b/qapi/audio.json
+index 519697c..a0ad2ee 100644
+--- a/qapi/audio.json
++++ b/qapi/audio.json
+@@ -456,6 +456,7 @@
+             { 'name': 'dbus', 'if': 'CONFIG_DBUS_DISPLAY' },
+             { 'name': 'dsound', 'if': 'CONFIG_AUDIO_DSOUND' },
+             { 'name': 'jack', 'if': 'CONFIG_AUDIO_JACK' },
++            'nokia',
+             { 'name': 'oss', 'if': 'CONFIG_AUDIO_OSS' },
+             { 'name': 'pa', 'if': 'CONFIG_AUDIO_PA' },
+             { 'name': 'pipewire', 'if': 'CONFIG_AUDIO_PIPEWIRE' },
+@@ -496,6 +497,7 @@
+                    'if': 'CONFIG_AUDIO_DSOUND' },
+     'jack':      { 'type': 'AudiodevJackOptions',
+                    'if': 'CONFIG_AUDIO_JACK' },
++    'nokia':     'AudiodevGenericOptions',
+     'oss':       { 'type': 'AudiodevOssOptions',
+                    'if': 'CONFIG_AUDIO_OSS' },
+     'pa':        { 'type': 'AudiodevPaOptions',
+diff --git a/system/meson.build b/system/meson.build
+index 83ca29b..13e7c15 100644
+--- a/system/meson.build
++++ b/system/meson.build
+@@ -45,9 +45,9 @@ if get_option('shared_lib')
+       input: files('qemu.symbols'),
+       output: 'qemu-ld64.symbols',
+       capture: true,
+-      command: ['sed', '-ne', 's/^[[:space:]]*\\(qemu_.*\\);/_\\1/p', '@INPUT@'])
++      command: ['sed', '-ne', 's/^.*\\(nokia_[a-z_]*\\);.*/_\\1/p', '@INPUT@'])
+     emulator_link_args += ['-Wl,-exported_symbols_list,system/qemu-ld64.symbols']
+   else
+-    emulator_link_args += ['-Xlinker', '--dynamic-list=' + (meson.project_source_root() / 'system/qemu.symbols')]
++    emulator_link_args += ['-Wl,--version-script=' + (meson.project_source_root() / 'system/qemu.symbols')]
+   endif
+ endif
+diff --git a/system/qemu.symbols b/system/qemu.symbols
+index 3e54dc5..e57af23 100644
+--- a/system/qemu.symbols
++++ b/system/qemu.symbols
+@@ -1,5 +1,4 @@
+ {
+-  qemu_init;
+-  qemu_main_loop;
+-  qemu_cleanup;
++  global: nokia_engine_get_api;
++  local: *;
+ };
+diff --git a/tcg/region.c b/tcg/region.c
+index 70996b5..97a8c1f 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -33,6 +33,9 @@
+ #include "tcg/tcg.h"
+ #include "exec/translation-block.h"
+ #include "tcg-internal.h"
++#ifdef CONFIG_SHARED_LIBRARY_BUILD
++#include "ui/nokia_ui.h"
++#endif
+ #include "host/cpuinfo.h"
+ 
+ 
+@@ -687,6 +690,15 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
+     ERRP_GUARD();
+     int prot, flags;
+ 
++#ifdef CONFIG_SHARED_LIBRARY_BUILD
++    if (nokia_hooks.jit_size) {
++        /* prepared and tried by ios/Engine/nokia_engine.c, which knows the rules of each iOS version */
++        region.start_aligned = nokia_hooks.jit_rw;
++        region.total_size = size;
++        tcg_splitwx_diff = nokia_hooks.jit_rx - nokia_hooks.jit_rw;
++        return PROT_READ | PROT_WRITE;
++    }
++#endif
+     if (splitwx) {
+         prot = alloc_code_gen_buffer_splitwx(size, errp);
+         if (prot >= 0) {
+@@ -759,6 +771,11 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_cpus)
+     int have_prot, need_prot;
+ 
+     /* Size the buffer.  */
++#ifdef CONFIG_SHARED_LIBRARY_BUILD
++    if (nokia_hooks.jit_size) {
++        tb_size = nokia_hooks.jit_size;
++    }
++#endif
+     if (tb_size == 0) {
+         size_t phys_mem = qemu_get_host_physmem();
+         if (phys_mem == 0) {
+diff --git a/ui/meson.build b/ui/meson.build
+index 35fb04c..38e24dd 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -191,3 +191,5 @@ if have_system
+ endif
+ 
+ modules += {'ui': ui_modules}
++
++system_ss.add(files('nokia_ui.c'))      # screen, keys and control of the nokia-c5 machine as a library
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index b2e26e2..c98a938 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -12,6 +12,9 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/thread.h"
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
+ #include "qemu/atomic.h"
+ #include "qemu/notify.h"
+ #include "qemu-thread-common.h"
+@@ -519,6 +522,12 @@ static void *qemu_thread_start(void *args)
+ # endif
+     }
+     QEMU_TSAN_ANNOTATE_THREAD_NAME(qemu_thread_args->name);
++#if defined(__APPLE__) && defined(CONFIG_SHARED_LIBRARY_BUILD)
++    /* a thread without a class can be put on a slow core: the processor of the phone must not be */
++    if (g_strcmp0(qemu_thread_args->name, "call_rcu")) {
++        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    }
++#endif
+     g_free(qemu_thread_args->name);
+     g_free(qemu_thread_args);
+ 

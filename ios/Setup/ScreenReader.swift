@@ -533,8 +533,24 @@ public final class FontScreenReader: ScreenReader {
             if let k = run.max(by: { far($0) < far($1) }), far(k) > 300 { l[k].isHighlighted = true }
         }
         let dark = single.filter { onDark(l[$0]) }, bright = single.filter { !onDark(l[$0]) }
-        guard !dark.isEmpty, !bright.isEmpty else { return }
-        let marked = dark.count != bright.count ? (dark.count < bright.count ? dark : bright) : (dark[0] > bright[0] ? dark : bright)
+        guard !single.isEmpty else { return }
+        // How light most of the list is; the bar of the selected item covers less than half of it.
+        var levels: [Int] = []
+        for y in stride(from: 44, to: frame.height - 28, by: 4) { for x in stride(from: 4, to: frame.width - 4, by: 8) { levels.append(light(frame.pixels[y * frame.width + x])) } }
+        levels.sort()
+        let isLight = levels[levels.count / 2] > 1275
+        let marked: [Int]
+        if dark.isEmpty || bright.isEmpty {
+            // Every line is of one kind: a list with one entry has a bar behind it from side to side, at the top. (A note looks like that
+            // too, but it stands at the bottom.)
+            guard single.count <= 2, l[single[0]].frame.y < 110, dark.isEmpty != isLight else { return }
+            let b = l[single[0]].frame, y = b.y + b.height / 2
+            let bar = stride(from: 8, to: frame.width - 12, by: 2).filter { abs(light(frame.pixels[y * frame.width + $0]) - levels[levels.count / 2]) > 300 }
+            guard bar.count > (frame.width - 20) / 2 * 3 / 4 else { return }
+            marked = single
+        } else {
+            marked = dark.count != bright.count ? (dark.count < bright.count ? dark : bright) : (isLight ? dark : bright)
+        }
         for k in marked { l[k].isHighlighted = true }
     }
 }
