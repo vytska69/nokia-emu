@@ -28,7 +28,6 @@ targetTemplates:
       - path: App/Support
       - path: App/Resources
       - path: Setup
-        excludes: ["**/Tests/**", "**/*.md", "**/Package.swift", "**/*.py", "**/.*"]
     dependencies:
       - package: NokiaImport
         product: NokiaImport
