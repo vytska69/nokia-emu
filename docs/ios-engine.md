@@ -58,7 +58,8 @@ The machine finds the pending interrupt in a bit mask and reads the flash in pie
 ## Tested
 
 With the frameworks' sources built for Linux: start, keys, picture, sound, pause, quit, Mobile Speak speaking Lithuanian on the C5-00, and
-the start of the E52 up to its home screen. TCTI with the real firmware ran only on an emulated ARM computer. Not tested: any iPhone.
+the start of the E52 up to its home screen; ten minutes with 69 keys. TCTI with the real firmware ran only on an emulated ARM computer, up to
+the question for the date. Not tested: any iPhone, and JIT permission under iOS.
 
 ## Sources
 
