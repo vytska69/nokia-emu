@@ -1,0 +1,215 @@
+import CImport
+import Foundation
+
+public enum PhoneModel: String, Codable, CaseIterable, Sendable {
+    case c5 = "RM-645"
+    case e52 = "RM-469"
+
+    public var name: String { self == .c5 ? "Nokia C5-00" : "Nokia E52" }
+}
+
+/// The firmware files the phone needs. The user data file (uda) is left out: the phone formats its own.
+public enum FirmwarePart: String, Codable, CaseIterable, Sendable {
+    case core, rofs2, rofs3, eno = "ENO"
+}
+
+/// A file as the user has it: in a folder or inside an archive.
+public struct SourceFile {
+    enum Place {
+        case file(URL)
+        case zip(URL, ZipArchive.Entry)
+        case archive(URL, Int)
+    }
+
+    /// Path inside the chosen folder or archive.
+    public let path: String
+    public let size: Int64
+    let place: Place
+    let encrypted: Bool
+
+    public var name: String { path.split(separator: "/").last.map(String.init) ?? path }
+    var folder: String { path.split(separator: "/").dropLast().joined(separator: "/") }
+
+    func source() throws -> ByteSource {
+        if encrypted { throw ImportError.archiveEncrypted(name) }
+        switch place {
+        case .file(let url): return try FileSource(url)
+        case .zip(let url, let entry): return try ZipSource(RawFile(reading: url), entry)
+        case .archive(let url, let index): return try ArchiveSource(url, index: index)
+        }
+    }
+}
+
+/// One firmware found by the scan.
+public struct FirmwarePackage {
+    /// nil when the file names do not say it, or for a phone that is not supported (see `rm`).
+    public let model: PhoneModel?
+    /// "RM-645"
+    public let rm: String?
+    /// "071.005"
+    public let version: String?
+    /// In the order they are written.
+    public let files: [(part: FirmwarePart, file: SourceFile)]
+
+    /// Without these the phone does not start.
+    public var missing: [FirmwarePart] { [.core, .rofs2].filter { part in !files.contains { $0.part == part } } }
+    public var core: SourceFile? { files.first { $0.part == .core }?.file }
+    var size: Int64 { files.reduce(0) { $0 + $1.file.size } }
+}
+
+public enum Scanner {
+    /// The firmware packages in what the user chose: folders, archives (.zip, and .rar or .7z where the system can open them) or the
+    /// .fpsx files themselves. The most complete copy of each firmware comes first; never empty.
+    public static func firmware(in urls: [URL], isCancelled: () -> Bool = { false }) throws -> [FirmwarePackage] {
+        let all = try files(in: urls, extensions: ["fpsx"], isCancelled: isCancelled)
+        var groups: [(folder: String, files: [(part: FirmwarePart, file: SourceFile)])] = []
+        for (container, file) in all {
+            guard let part = part(of: file.name) else { continue }
+            let folder = "\(container)/\(file.folder)"
+            if let i = groups.firstIndex(where: { $0.folder == folder }) {
+                groups[i].files.append((part, file))
+            } else {
+                groups.append((folder, [(part, file)]))
+            }
+        }
+        let everything = groups.flatMap { $0.files }
+        guard !everything.isEmpty else { throw ImportError.noFirmware }
+        var packages: [FirmwarePackage] = []
+        for group in groups {
+            let cores = group.files.filter { $0.part == .core }
+            for core in cores {
+                let (rm, version) = identity(core.file.name)
+                func belongs(_ item: (part: FirmwarePart, file: SourceFile)) -> Bool {
+                    let (otherRM, otherVersion) = identity(item.file.name)
+                    return (otherRM == nil || otherRM == rm) && (otherVersion == nil || otherVersion == version)
+                }
+                var parts = group.files.filter { $0.part != .core && (cores.count == 1 || belongs($0)) }
+                if !parts.contains(where: { $0.part == .rofs2 }), everything.filter({ $0.part == .core }).count == 1 {
+                    parts = everything.filter { $0.part != .core }                        // each file in a folder of its own
+                }
+                packages.append(package([core] + parts, rm: rm ?? parts.lazy.compactMap { identity($0.file.name).rm }.first, version: version))
+            }
+        }
+        if packages.isEmpty { throw ImportError.missingPart(.core) }
+        let ranked = packages.enumerated().sorted {
+            let a = $0.element.kinds, b = $1.element.kinds
+            return a != b ? a > b : $0.offset < $1.offset
+        }.map { $0.element }
+        var seen = Set<String>()
+        return ranked.filter { seen.insert($0.core!.name.lowercased()).inserted }
+    }
+
+    /// The Symbian applications (.sis, .sisx) in what the user chose, for the memory card.
+    public static func applications(in urls: [URL], isCancelled: () -> Bool = { false }) throws -> [SourceFile] {
+        try files(in: urls, extensions: ["sis", "sisx"], isCancelled: isCancelled).map { $0.file }
+    }
+
+    private static func package(_ files: [(part: FirmwarePart, file: SourceFile)], rm: String?, version: String?) -> FirmwarePackage {
+        let order = FirmwarePart.allCases
+        let sorted = files.sorted {
+            let a = order.firstIndex(of: $0.part)!, b = order.firstIndex(of: $1.part)!
+            return a != b ? a < b : Array($0.file.name.unicodeScalars).lexicographicallyPrecedes(Array($1.file.name.unicodeScalars))
+        }
+        return FirmwarePackage(model: rm.flatMap(PhoneModel.init), rm: rm, version: version, files: sorted)
+    }
+
+    static func part(of name: String) -> FirmwarePart? {
+        let low = name.lowercased()
+        return low.contains("core") ? .core : low.contains("rofs2") ? .rofs2 : low.contains("rofs3") ? .rofs3
+            : name.contains("ENO") || low.contains("_eno") ? .eno : nil
+    }
+
+    /// ("RM-645", "071.005") from "rm645_071.005_prd.core.fpsx"
+    static func identity(_ name: String) -> (rm: String?, version: String?) {
+        func match(_ pattern: String) -> String? {
+            let whole = NSRange(name.startIndex..., in: name)
+            guard let m = try! NSRegularExpression(pattern: pattern, options: .caseInsensitive).firstMatch(in: name, range: whole),
+                  let r = Range(m.range(at: 1), in: name) else { return nil }
+            return String(name[r])
+        }
+        return (match("rm-?([0-9]{2,4})(?![0-9])").map { "RM-\($0)" }, match("rm-?[0-9]{2,4}_([0-9]{3}\\.[0-9]{3})_"))
+    }
+
+    private static func files(in urls: [URL], extensions: Set<String>, isCancelled: () -> Bool) throws -> [(container: String, file: SourceFile)] {
+        var loose: [(String, SourceFile)] = [], packed: [(String, SourceFile)] = []
+        var archives: [URL] = [], waiting: String?
+
+        func visit(_ url: URL, path: String, container: String) {
+            let name = url.lastPathComponent, ext = url.pathExtension.lowercased()
+            if name.hasPrefix(".") {
+                // ".name.fpsx.icloud" stands for a file that is still in iCloud
+                if ext == "icloud", extensions.union(["zip", "rar", "7z"]).contains((name as NSString).deletingPathExtension.lowercased()
+                    .split(separator: ".").last.map(String.init) ?? "") {
+                    waiting = String(name.dropFirst().dropLast(7))
+                }
+            } else if extensions.contains(ext) {
+                let real = url.resolvingSymlinksInPath()
+                let size = (try? FileManager.default.attributesOfItem(atPath: real.path)[.size] as? NSNumber)?.int64Value ?? 0
+                loose.append((container, SourceFile(path: path, size: size, place: .file(real), encrypted: false)))
+            } else if ["zip", "rar", "7z"].contains(ext) {
+                archives.append(url)
+            }
+        }
+
+        for (number, url) in urls.enumerated() {
+            var isFolder: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder) else { throw ImportError.unreadable(url.lastPathComponent) }
+            if isFolder.boolValue {
+                guard let list = FileManager.default.enumerator(atPath: url.path) else { throw ImportError.unreadable(url.lastPathComponent) }
+                var paths: [String] = []
+                while let path = list.nextObject() as? String {
+                    if isCancelled() { throw ImportError.cancelled }
+                    paths.append(path)
+                }
+                for path in paths.sorted() { visit(url.appendingPathComponent(path), path: path, container: "\(number)") }
+            } else {
+                let before = loose.count + archives.count
+                visit(url, path: url.lastPathComponent, container: "files")               // files chosen together belong together
+                if loose.count + archives.count == before, archiveKind(url) != nil { archives.append(url) }
+            }
+        }
+        var failure: ImportError?
+        for url in archives {
+            if isCancelled() { throw ImportError.cancelled }
+            do {
+                switch archiveKind(url) {
+                case .zip?:
+                    for entry in try ZipArchive(url).entries where wanted(entry.name) {
+                        packed.append((url.path, SourceFile(path: entry.name.replacingOccurrences(of: "\\", with: "/"), size: entry.size,
+                                                            place: .zip(url, entry), encrypted: entry.encrypted)))
+                    }
+                case .other?:
+                    for (i, entry) in try ArchiveSource.list(url).enumerated() where wanted(entry.name) {
+                        packed.append((url.path, SourceFile(path: entry.name, size: entry.size, place: .archive(url, i), encrypted: entry.encrypted)))
+                    }
+                case nil:
+                    throw ImportError.damaged(url.lastPathComponent)
+                }
+            } catch let error as ImportError {
+                failure = failure ?? error
+            }
+        }
+        func wanted(_ path: String) -> Bool {
+            let name = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+            return !name.hasPrefix(".") && extensions.contains((name as NSString).pathExtension.lowercased())
+        }
+        // What can be read counts; say why something could not be read only when nothing was found.
+        if loose.isEmpty, packed.isEmpty {
+            if let waiting { throw ImportError.notDownloaded(waiting) }
+            if let failure { throw failure }
+        }
+        return loose + packed
+    }
+
+    private enum ArchiveKind { case zip, other }
+
+    private static func archiveKind(_ url: URL) -> ArchiveKind? {
+        guard let head = try? RawFile(reading: url).read(at: 0, count: 6) else { return nil }
+        if head.starts(with: [0x50, 0x4b]) { return .zip }
+        return head.starts(with: Array("Rar!".utf8)) || head.starts(with: [0x37, 0x7a, 0xbc, 0xaf]) ? .other : nil
+    }
+}
+
+private extension FirmwarePackage {
+    var kinds: Int { Set(files.map { $0.part }).count }
+}
