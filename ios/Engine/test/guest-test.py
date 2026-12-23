@@ -11,7 +11,10 @@ folder = tempfile.mkdtemp()
 rom = os.path.join(folder, 'guest.rom')
 with open(rom, 'wb') as f:
     f.write(b''.join(struct.pack('<I', int(word, 16)) for word in open(os.path.join(here, 'guest.hex'))))
-options = ['-M', 'nokia-c5', '-kernel', rom, '-display', 'none', '-serial', 'none', '-monitor', 'none', '-no-reboot', '-d', 'unimp']
+# the machine slows its clock while the processor is busy, which would falsify the times
+source = open(os.path.join(here, '../../../qemu/hw/arm/nokia_c5.c')).read()
+machine = 'nokia-c5' + (',busy-clock=100' if '"busy-clock"' in source else '')
+options = ['-M', machine, '-kernel', rom, '-display', 'none', '-serial', 'none', '-monitor', 'none', '-no-reboot', '-d', 'unimp']
 failed = False
 for name in names:
     command = [program] + (['-e', name, '-t', '100', '-o', os.path.join(folder, 'x'), '--'] if name else []) + options

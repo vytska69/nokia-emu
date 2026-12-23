@@ -15,7 +15,7 @@ fi
 # QEMU's configure needs a Python with distlib
 [ -x "$OUT/python/bin/python3" ] || { ${PYTHON:-python3} -m venv "$OUT/python"; "$OUT/python/bin/pip" -q install distlib; }
 kinds=JIT
-case $(uname -m) in arm64|aarch64) kinds="JIT TCTI";; esac
+case $(uname -m) in arm64|aarch64) kinds="JIT TCTI"; export CC=clang CXX=clang++;; esac     # gcc has no naked functions for arm64
 for kind in $kinds; do
   mkdir -p "$OUT/$kind"; cd "$OUT/$kind"
   more=(); [ $kind = JIT ] || more=(--enable-tcg-threaded-interpreter)

@@ -21,7 +21,7 @@ run() { "$@" > "$OUT/step.log" 2>&1 || { echo "failed: $*"; grep -E -A8 "error:|
 # ---- glib with libffi, pcre2 and a stand-in for libintl, everything in one static library ----
 if [ ! -f "$DEPS/lib/pkgconfig/glib-2.0.pc" ]; then
   cd "$OUT/src"
-  [ -f glib.tar.xz ] || curl -fL --retry 5 --retry-all-errors -o glib.tar.xz "https://download.gnome.org/sources/glib/${GLIB%.*}/glib-$GLIB.tar.xz"
+  [ -f glib.tar.xz ] || curl -sSfL --retry 5 --retry-all-errors -o glib.tar.xz "https://download.gnome.org/sources/glib/${GLIB%.*}/glib-$GLIB.tar.xz"
   [ "$(shasum -a 256 glib.tar.xz | cut -d' ' -f1)" = $GLIB_SUM ] || { echo "glib: wrong checksum" >&2; exit 1; }
   rm -rf glib-$GLIB glib-build; tar xf glib.tar.xz
   quoted=$(printf "'%s'," $FLAGS)
@@ -107,7 +107,7 @@ for kind in JIT TCTI; do
   if [ ! -f build.ninja ]; then
     CC="$CLANG $FLAGS" CXX="$CLANG++ $FLAGS" OBJCC="$CLANG $FLAGS" AR=$(tool ar) NM=$(tool nm) RANLIB=$(tool ranlib) STRIP=$(tool strip) \
       run "$OUT/qemu/configure" --cross-prefix= --cpu=aarch64 --host-cc=cc --python="$OUT/python/bin/python3" "${ENGINE_OPTIONS[@]}" ${more[@]+"${more[@]}"} \
-      --enable-ucontext --with-coroutine=libucontext --disable-cocoa --disable-coreaudio --extra-ldflags="-framework CoreFoundation -framework Foundation -liconv"
+      --extra-cflags=-Werror=unguarded-availability-new --enable-ucontext --with-coroutine=libucontext --disable-cocoa --disable-coreaudio --extra-ldflags="-framework CoreFoundation -framework Foundation -liconv"
   fi
   run ninja ${JOBS:+-j$JOBS} libqemu-arm-softmmu.dylib
   framework Nokia$kind libqemu-arm-softmmu.dylib

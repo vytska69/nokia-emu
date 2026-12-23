@@ -68,7 +68,7 @@ jobs:
         run: |
           set -o pipefail
           if [ "$(uname)" = Darwin ]; then brew install ninja pkgconf glib >/dev/null 2>&1 || true
-          else sudo apt-get update -q >/dev/null; sudo apt-get install -qy ninja-build libglib2.0-dev flex bison python3-venv >/dev/null; fi
+          else sudo apt-get update -q >/dev/null; sudo apt-get install -qy ninja-build libglib2.0-dev flex bison clang python3-venv >/dev/null; fi
           ios/scripts/build-host.sh host 2>&1 | tee ci-log.txt
           rm -rf host/qemu host/JIT host/TCTI host/python host/*.tar.xz
       - name: Test

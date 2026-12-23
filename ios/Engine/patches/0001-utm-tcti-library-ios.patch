@@ -3137,7 +3137,7 @@ index 0000000..39acec7
 +    case INDEX_op_qemu_ld_a64_i32:
 +    {
 +        MemOp opc = get_memop(args[2]);
-+        unsigned a_bits = get_alignment_bits(opc);
++        unsigned a_bits = memop_alignment_bits(opc);
 +        unsigned s_bits = opc & MO_SIZE;
 +
 +        void *gadget;
@@ -3162,7 +3162,7 @@ index 0000000..39acec7
 +    case INDEX_op_qemu_ld_a64_i64:
 +    {
 +        MemOp opc = get_memop(args[2]);
-+        unsigned a_bits = get_alignment_bits(opc);
++        unsigned a_bits = memop_alignment_bits(opc);
 +        unsigned s_bits = opc & MO_SIZE;
 +
 +        void *gadget;
@@ -3203,7 +3203,7 @@ index 0000000..39acec7
 +    case INDEX_op_qemu_st_a64_i32:
 +    {
 +        MemOp opc = get_memop(args[2]);
-+        unsigned a_bits = get_alignment_bits(opc);
++        unsigned a_bits = memop_alignment_bits(opc);
 +        unsigned s_bits = opc & MO_SIZE;
 +
 +        void *gadget;
@@ -3229,7 +3229,7 @@ index 0000000..39acec7
 +    case INDEX_op_qemu_st_a64_i64:
 +    {
 +        MemOp opc = get_memop(args[2]);
-+        unsigned a_bits = get_alignment_bits(opc);
++        unsigned a_bits = memop_alignment_bits(opc);
 +        unsigned s_bits = opc & MO_SIZE;
 +
 +        void *gadget;
