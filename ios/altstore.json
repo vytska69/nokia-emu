@@ -16,12 +16,12 @@
       "category": "utilities",
       "versions": [
         {
-          "version": "0.2.17",
-          "buildVersion": "17",
-          "date": "2026-12-23T08:26:01Z",
+          "version": "0.2.19",
+          "buildVersion": "19",
+          "date": "2026-12-23T17:33:24Z",
           "downloadURL": "https://github.com/vytska69/nokia-emu/releases/download/ios-latest/NokiaEmu.ipa",
-          "size": 11400779,
-          "sha256": "a2046792bf5a09992083ad4b403c21a4ee1f1b3abcf085ffc2871612d4673b9f",
+          "size": 11423024,
+          "sha256": "c6404b485d61d9fd5c353a1d2cd0ec79be1351385813e0c45369c57db68aaad3",
           "minOSVersion": "15.0"
         }
       ],
