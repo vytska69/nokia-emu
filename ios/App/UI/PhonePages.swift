@@ -140,7 +140,8 @@ final class PhoneViewController: FormViewController, UIDocumentPickerDelegate {
         do {
             if let session = PhoneSession.current {
                 guard session.phone == phone else { return tell(L("start.other"), L("start.other.text", session.phone.name)) }
-                return show(session)
+                show(session)
+                return
             }
             show(try PhoneSession.start(phone, store: store))
         } catch { tell(L("start.failed"), describe(error)) }

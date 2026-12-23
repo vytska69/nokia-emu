@@ -20,12 +20,12 @@ def macho(name, data):
     magic, cpu, _, kind, count, _, _, _ = struct.unpack_from('<8I', data)
     if magic != 0xfeedfacf or cpu != 0x0100000c:
         return bad(f'{name}: not a program for arm64 only')
-    at, libraries, paths, minimum, signature, encrypted = 32, [], [], None, None, 0
+    at, libraries, weak, paths, minimum, signature, encrypted = 32, [], [], [], None, None, 0
     for _ in range(count):
         command, size = struct.unpack_from('<2I', data, at)
         if command in (0xc, 0x80000018, 0x8000001f):        # LC_LOAD_DYLIB, weak, re-export
             offset = struct.unpack_from('<I', data, at + 8)[0]
-            libraries.append(data[at + offset:at + size].split(b'\0')[0].decode())
+            (weak if command == 0x80000018 else libraries).append(data[at + offset:at + size].split(b'\0')[0].decode())
         elif command == 0x8000001c:                         # LC_RPATH
             paths.append(data[at + 12:at + size].split(b'\0')[0].decode())
         elif command == 0x32:                               # LC_BUILD_VERSION
@@ -40,10 +40,11 @@ def macho(name, data):
             signature = struct.unpack_from('<2I', data, at + 8)
         at += size
     print('  libraries:', ' '.join(libraries))
+    print('  libraries it can do without:', ' '.join(weak) or '-')
     print('  search paths:', ' '.join(paths) or '-', '| signature:', 'yes' if signature else 'none', '| encrypted:', bool(encrypted))
     if minimum != '15.0':
         bad(f'{name}: needs iOS {minimum}')
-    for library in libraries:
+    for library in libraries + weak:
         if not re.match(r'/usr/lib/|/System/Library/|@rpath/NokiaEngine\.framework/NokiaEngine$|@rpath/libswift', library):
             bad(f'{name} needs {library}')
         if library.startswith('@rpath/libswift'):
