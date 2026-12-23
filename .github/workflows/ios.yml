@@ -30,7 +30,7 @@ jobs:
           unzip -q "$RUNNER_TEMP/xg.zip" -d "$RUNNER_TEMP" && echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       # the engine, with the caches of ios-engine.yml
       - id: engine
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with: { path: out/Frameworks, key: "ios-frameworks-1-${{ hashFiles('ios/Engine/**', 'ios/scripts/**', 'qemu/**') }}" }
       - if: steps.engine.outputs.cache-hit != 'true'
         uses: actions/cache@v4
@@ -41,6 +41,9 @@ jobs:
           pip install -q meson ninja pkgconf
           command -v pkg-config || ln -s "$(command -v pkgconf)" "$(dirname "$(command -v pkgconf)")/pkg-config"
           ios/scripts/build-ios.sh out
+      - if: steps.engine.outputs.cache-hit != 'true'      # kept at once, also when a later step fails
+        uses: actions/cache/save@v4
+        with: { path: out/Frameworks, key: "${{ steps.engine.outputs.cache-primary-key }}" }
       - name: App
         run: ios/build-ipa.sh out/Frameworks out/ipa ${{ github.run_number }}
       - uses: actions/upload-artifact@v4
@@ -57,7 +60,7 @@ jobs:
           Made from commit $GITHUB_SHA. The emulator is QEMU 9.2.4 (GPL-2.0) with the changes in \`qemu/\` and \`ios/Engine/\` of that commit;
           \`ios/scripts/build-ios.sh\` builds it.
           X
-          gh release view ios-latest >/dev/null 2>&1 || gh release create ios-latest --target "$GITHUB_SHA" --prerelease --title "NokiaEmu iOS" --notes-file notes.md
+          gh release view ios-latest >/dev/null 2>&1 || gh release create ios-latest --prerelease --title "NokiaEmu iOS" --notes-file notes.md
           gh release upload ios-latest out/ipa/NokiaEmu.ipa --clobber
           gh release edit ios-latest --notes-file notes.md
 
