@@ -1,14 +1,12 @@
-# The app: NokiaEmu.ipa, not signed (AltStore signs it with the user's own Apple ID), an artifact of each run;
-# in the release "ios-latest" when the owner asks for it.
+# The app: NokiaEmu.ipa, not signed (AltStore signs it with the user's own Apple ID), published in the rolling
+# release "ios-latest".
 # There is no firmware in it, nor in this repository; the user imports his own in the app.
 name: iOS app
 on:
   push:
     branches: [main]
-    paths: ['ios/**', 'qemu/**', '!**/test/**', '!**/Tests/**', '!ios/scripts/build-host.sh', '!**.md']
+    paths: ['ios/**', 'qemu/**', '.github/workflows/ios.yml', '!**/test/**', '!**/Tests/**', '!ios/scripts/build-host.sh', '!**.md']
   workflow_dispatch:
-    inputs:
-      publish: { description: 'Publish the IPA in the release "ios-latest"', type: boolean, default: false }
 permissions:
   contents: write            # the release
 # one build at a time; of the pushes in the meantime only the newest is built afterwards
@@ -19,42 +17,55 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
 jobs:
+  # A race of two kinds of Macs, as their waiting times differ: the first one publishes, the other then has nothing to do.
   ipa:
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-26, macos-15-intel] }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - id: race
+        run: |
+          there=$(gh release view ios-latest --json body --jq .body 2>/dev/null | sed -n 's/^Build \([0-9]*\)\..*/\1/p')
+          if [ "${there:-0}" -ge "$GITHUB_RUN_NUMBER" ]; then echo "build $there is published already"; echo "lost=1" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.race.outputs.lost != '1'
+        uses: actions/checkout@v4
+      - if: steps.race.outputs.lost != '1'
+        uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - name: XcodeGen
+      - if: steps.race.outputs.lost != '1'
+        name: XcodeGen
         run: |            # not from Homebrew, which compiles everything on Intel Macs
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/xg.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
           echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xg.zip" | shasum -a 256 -c
           unzip -q "$RUNNER_TEMP/xg.zip" -d "$RUNNER_TEMP" && echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       # the engine, with the caches of ios-engine.yml
-      - id: engine
+      - if: steps.race.outputs.lost != '1'
+        id: engine
         uses: actions/cache/restore@v4
         with: { path: out/Frameworks, key: "ios-frameworks-1-${{ hashFiles('ios/Engine/**', 'ios/scripts/**', 'qemu/**') }}" }
-      - if: steps.engine.outputs.cache-hit != 'true'
+      - if: steps.race.outputs.lost != '1' && steps.engine.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with: { path: out/deps, key: "ios-deps-1-${{ hashFiles('ios/scripts/build-ios.sh') }}" }
-      - if: steps.engine.outputs.cache-hit != 'true'
+      - if: steps.race.outputs.lost != '1' && steps.engine.outputs.cache-hit != 'true'
         name: Engine
         run: |
           pip install -q meson ninja pkgconf
           command -v pkg-config || ln -s "$(command -v pkgconf)" "$(dirname "$(command -v pkgconf)")/pkg-config"
           ios/scripts/build-ios.sh out
-      - if: steps.engine.outputs.cache-hit != 'true'      # kept at once, also when a later step fails
+      - if: steps.race.outputs.lost != '1' && steps.engine.outputs.cache-hit != 'true'      # kept at once, also when a later step fails
         uses: actions/cache/save@v4
         with: { path: out/Frameworks, key: "${{ steps.engine.outputs.cache-primary-key }}" }
-      - name: App
+      - if: steps.race.outputs.lost != '1'
+        name: App
         run: ios/build-ipa.sh out/Frameworks out/ipa ${{ github.run_number }}
-      - uses: actions/upload-artifact@v4
-        with: { name: NokiaEmu, path: out/ipa/NokiaEmu.ipa, if-no-files-found: error }
-      # Publishing is the owner's decision: only when he starts the workflow himself and ticks the box.
-      - name: Release
-        if: github.event_name == 'workflow_dispatch' && inputs.publish
-        env: { GH_TOKEN: "${{ github.token }}" }
+      - if: steps.race.outputs.lost != '1'
+        uses: actions/upload-artifact@v4
+        with: { name: "NokiaEmu-${{ matrix.os }}", path: out/ipa/NokiaEmu.ipa, if-no-files-found: error }
+      - if: steps.race.outputs.lost != '1'
+        name: Release
         run: |
           there=$(gh release view ios-latest --json body --jq .body 2>/dev/null | sed -n 's/^Build \([0-9]*\)\..*/\1/p')
           if [ "${there:-0}" -ge "$GITHUB_RUN_NUMBER" ]; then echo "build $there is published already"; exit 0; fi
@@ -67,6 +78,8 @@ jobs:
           X
           gh release view ios-latest >/dev/null 2>&1 || gh release create ios-latest --prerelease --title "NokiaEmu iOS" --notes-file notes.md
           gh release upload ios-latest out/ipa/NokiaEmu.ipa --clobber
+          # the tag moves along; GitHub refuses it when main has another workflow file in the meantime
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/ios-latest" -f sha="$GITHUB_SHA" -F force=true --jq .object.sha || echo "::warning::the tag stays where it was"
           gh release edit ios-latest --notes-file notes.md
 
   # The same app with a stand-in for the emulator, in the simulator: does it start, and what does it look like?
