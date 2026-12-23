@@ -1,4 +1,4 @@
-Subject: iOS: build on a Mac for iPhone, do not use functions of new systems only
+Subject: iOS: build on a Mac for iPhone, do not use functions of new systems only; TCTI also on Linux
 SPDX-License-Identifier: GPL-2.0-or-later
 ---
 diff --git a/configure b/configure
@@ -28,3 +28,35 @@ index 3027333..908b749 100644
  config_host_data.set('HAVE_SYSTEM_FUNCTION', cc.has_function('system', prefix: '#include <stdlib.h>'))
  if rbd.found()
    config_host_data.set('HAVE_RBD_NAMESPACE_EXISTS',
+diff --git a/tcg/aarch64-tcti/tcti-gadget-gen.py b/tcg/aarch64-tcti/tcti-gadget-gen.py
+index 275c4ba..2974eac 100755
+--- a/tcg/aarch64-tcti/tcti-gadget-gen.py
++++ b/tcg/aarch64-tcti/tcti-gadget-gen.py
+@@ -8,6 +8,9 @@
+ import sys
+ import itertools
+ 
++# C names begin with _ in assembly code for Apple systems
++C_SYMBOL = '_' if sys.platform == 'darwin' else ''
++
+ # Epilogue code follows at the end of each gadget, and handles continuing execution.
+ EPILOGUE = ( 
+     # Load our next gadget address from our bytecode stream, advancing it.
+@@ -496,7 +499,7 @@ def ld_thunk(name, fastpath_32b, fastpath_64b, slowpath_helper, immediate=None,
+                     "mov   x3, x28",
+ 
+                     # Perform our actual core code.
+-                    f"bl _{slowpath_helper}",
++                    f"bl {C_SYMBOL}{slowpath_helper}",
+ 
+                     # Temporarily store our result in a register that won't get trashed.
+                     "mov x27, x0",
+@@ -576,7 +579,7 @@ def st_thunk(name, fastpath_32b, fastpath_64b, slowpath_helper, immediate=None,
+                     "mov   x4, x28",
+ 
+                     # Perform our actual core code.
+-                    f"bl _{slowpath_helper}",
++                    f"bl {C_SYMBOL}{slowpath_helper}",
+ 
+                     # Restore our registers after our C call.
+                     *C_CALL_EPILOGUE,

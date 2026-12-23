@@ -21,7 +21,7 @@ for kind in $kinds; do
   more=(); [ $kind = JIT ] || more=(--enable-tcg-threaded-interpreter)
   [ -f build.ninja ] || "$QEMU/configure" --python="$OUT/python/bin/python3" "${ENGINE_OPTIONS[@]}" ${more[@]+"${more[@]}"} > configure.txt 2>&1 || { tail -40 configure.txt; exit 1; }
   if [ $kind = TCTI ]; then     # clang needs 5 GB for some of these files
-    ninja -j2 $(ninja -t targets all | grep -o "tcg/libtcg_system.*_gadgets.c.o" | sort -u) > gadgets.txt 2>&1 || { tail -40 gadgets.txt; exit 1; }
+    ninja -j1 $(ninja -t targets all | grep -o "tcg/libtcg_system.*_gadgets.c.o" | sort -u) > gadgets.txt 2>&1 || { tail -40 gadgets.txt; exit 1; }
   fi
   ninja ${JOBS:+-j$JOBS} libqemu-arm-softmmu.$EXT > ninja.txt 2>&1 || { grep -A12 "error:\|FAILED" ninja.txt | head -60; exit 1; }
   cp libqemu-arm-softmmu.$EXT "$OUT/libNokia$kind.$EXT"
