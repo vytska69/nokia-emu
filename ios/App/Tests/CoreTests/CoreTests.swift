@@ -111,6 +111,62 @@ final class KeyTests: XCTestCase {
     }
 }
 
+final class FrontTests: XCTestCase {
+    /// Width and height of the keypad view (below the buttons, without the safe area), from the first iPhone SE to the largest.
+    private let sizes = [(320.0, 520.0), (375, 619), (375, 680), (390, 715), (402, 730), (430, 791), (440, 812)]
+
+    private func all(_ check: (PhoneFront, Phone, Area) -> Void) {
+        for phone in Phone.allCases {
+            for (w, h) in sizes { for contrast in [false, true] { check(PhoneFront(phone, width: w, height: h, highContrast: contrast), phone, Area(0, 0, w, h)) } }
+        }
+    }
+
+    func testEveryKeyCanBeTouched() {
+        all { front, phone, view in
+            XCTAssertEqual(front.keys.map(\.key), phone.layout.keys)       // the same keys in the same order as in the plain look
+            for k in front.keys {
+                XCTAssertTrue(view.contains(k.touch), "\(phone) \(k.key)")
+                XCTAssertEqual(front.key(at: k.touch.center), k.key)
+                XCTAssertFalse(front.screen.overlaps(k.touch), "\(phone) \(k.key)")
+                XCTAssertEqual(front.keys.filter { $0.touch.overlaps(k.touch) }.count, 1, "\(phone) \(k.key)")
+                XCTAssertEqual(front.parts.filter { $0.box.contains(k.touch) }.count, 1, "\(phone) \(k.key)")
+                if view.width >= 375 { XCTAssertGreaterThanOrEqual(min(k.touch.width, k.touch.height), 44, "\(phone) \(k.key) \(view)") }
+            }
+        }
+    }
+
+    /// The finger hits the key where it sees it: the drawn key is on its place, but for small overlaps at the edges.
+    func testKeysAreDrawnWhereTheyAreTouched() {
+        all { front, phone, view in
+            for k in front.keys {
+                let b = k.outline.bounds
+                XCTAssertTrue(k.touch.inset(-8).contains(b), "\(phone) \(k.key) \(b) \(k.touch)")
+                XCTAssertTrue(k.touch.contains(b.center), "\(phone) \(k.key)")
+            }
+        }
+    }
+
+    func testScreenAndPictureFit() {
+        all { front, _, view in
+            XCTAssertEqual(front.screen.width / front.screen.height, 0.75, accuracy: 1e-9)
+            XCTAssertTrue(view.contains(front.screen))
+            XCTAssertGreaterThan(front.screen.height, view.height * 0.3)
+            for part in front.parts { XCTAssertFalse(front.screen.overlaps(part.box)) }
+            for mark in front.marks {
+                switch mark {
+                case .fill(let o, let paint):
+                    XCTAssertTrue(view.contains(o.bounds))
+                    XCTAssertFalse(paint.inks.isEmpty)
+                case .line(let o, _, _): XCTAssertTrue(view.contains(o.bounds))
+                case .text(let s, let c, let size, _, _):
+                    XCTAssertTrue(!s.isEmpty && size > 5)
+                    XCTAssertTrue(view.contains(c))
+                }
+            }
+        }
+    }
+}
+
 final class StoreTests: XCTestCase {
     private var root = URL(fileURLWithPath: "/")
     override func setUpWithError() throws {

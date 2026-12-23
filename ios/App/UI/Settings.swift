@@ -5,6 +5,7 @@ enum Settings {
     static let changed = Notification.Name("SettingsChanged")
 
     enum Language: String, CaseIterable { case lt, en }
+    enum Look: String, CaseIterable { case phone, plain }
     enum KeyNames: String, CaseIterable { case automatic, always, never }
 
     private static var store: UserDefaults { .standard }
@@ -23,6 +24,10 @@ enum Settings {
     static var keypadMode: KeypadMode {
         get { choice("keypadMode", .doubleTap) }
         set { set(newValue.rawValue, "keypadMode") }
+    }
+    static var look: Look {
+        get { choice("look", .phone) }
+        set { set(newValue.rawValue, "look") }
     }
     static var keyNames: KeyNames {
         get { choice("keyNames", .automatic) }

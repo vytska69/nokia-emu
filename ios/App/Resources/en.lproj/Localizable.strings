@@ -44,6 +44,7 @@
 "key.held" = "held down";
 "key.released" = "let go";
 "keypad" = "Phone keypad";
+"keypad.side" = "Side keys";
 "keypad.explore.hint" = "Slide a finger and listen. Lifting it presses the key. The key is held for as long as you hold a second finger down.";
 "keypad.press.hint" = "A key goes down as soon as you touch it and is held until you lift the finger.";
 "screen" = "%@ screen";
@@ -105,6 +106,10 @@
 "mode.doubleTap.text" = "The usual VoiceOver way: find a key and double-tap. Swipe up or down for the actions Long press and Hold. While one key is held you can press others.";
 "mode.explore.text" = "The whole keypad feels the finger directly. Slide and listen to the names. Lifting the finger presses the key. Touch anywhere with a second finger to hold the key until you lift that finger.";
 "mode.press.text" = "Like the keys of the real phone: a key goes down when touched and is held until you lift the finger. Several keys can be pressed together.";
+"look" = "Look of the phone";
+"look.phone" = "Like the real phone";
+"look.plain" = "Large plain keys";
+"look.footer" = "The keys, their names and actions are the same. With large plain keys the side keys are the top row of the keypad. With Increase Contrast on, the phone is drawn in white on black.";
 "names" = "Names of the keys";
 "names.automatic" = "Automatic";
 "names.always" = "Always say";
@@ -122,7 +127,7 @@
 "help.screen" = "Screen";
 "help.screen.text" = "The phone's screen is one element at the top. Swipe up and down to move in a list, double-tap to select. Swipe with three fingers to go left and right. Draw a Z with two fingers to press the right selection key.";
 "help.keypad" = "Keypad";
-"help.keypad.text" = "The keys are placed as on the phone. The top row has the keys from the side. Below are the selection keys with the arrows between them, then the digits. The C5-00 is switched on and off with a long press of End and power. The button at the top changes how the keypad works.";
+"help.keypad.text" = "The keys are placed as on the phone: below the screen the selection keys with the arrows between them, then the digits. The volume keys are at the right edge of the phone, on the E52 with mute between them and the camera key below, and its power key is on the top edge. With large plain keys, chosen in the settings, they are the top row of the keypad. The C5-00 is switched on and off with a long press of End and power. The button at the top changes how the keypad works.";
 "help.speak" = "Mobile Speak";
 "help.speak.text" = "On the C5-00 the command key of Mobile Speak is Menu: press it, then press another key. When Mobile Speak talks, switch off reading the phone's screen in the settings. If VoiceOver makes the phone quieter, switch off audio ducking of VoiceOver.";
 "help.keyboard" = "External keyboard";

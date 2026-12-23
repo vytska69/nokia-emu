@@ -31,6 +31,9 @@ final class SettingsViewController: FormViewController {
             Section(L("mode"), footer: L("mode.\(Settings.keypadMode.rawValue).text"), KeypadMode.allCases.map { mode in
                 .choice(L("mode." + mode.rawValue), selected: Settings.keypadMode == mode, again { Settings.keypadMode = mode })
             }),
+            Section(L("look"), footer: L("look.footer"), Settings.Look.allCases.map { look in
+                .choice(L("look." + look.rawValue), selected: Settings.look == look, again { Settings.look = look })
+            }),
             Section(L("names"), footer: L("names.footer"), Settings.KeyNames.allCases.map { names in
                 .choice(L("names." + names.rawValue), selected: Settings.keyNames == names, again { Settings.keyNames = names })
             }),

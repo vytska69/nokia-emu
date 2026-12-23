@@ -1,6 +1,6 @@
 import UIKit
 
-/// The running phone: buttons of the app on top, then the phone's screen, and its keypad on the larger lower part.
+/// The running phone: buttons of the app on top, below them the phone with its screen and keys.
 final class RunViewController: UIViewController {
     private let session: PhoneSession
     private let keypad: KeypadView
@@ -32,15 +32,16 @@ final class RunViewController: UIViewController {
         }
         let bar = UIStackView(arrangedSubviews: [close, pause, mode, settings])
         bar.distribution = .fillEqually
-        for v in [bar, session.screen, keypad] {
+        for v in [bar, keypad] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
+        view.addSubview(session.screen)         // placed on the keypad view, which knows where the screen of the phone is
+        keypad.onLayout = { [weak self] in self?.placeScreen() }
         let safe = view.safeAreaLayoutGuide
         var constraints = [bar.topAnchor.constraint(equalTo: safe.topAnchor), bar.heightAnchor.constraint(equalToConstant: 48),
-                           session.screen.topAnchor.constraint(equalTo: bar.bottomAnchor), session.screen.bottomAnchor.constraint(equalTo: keypad.topAnchor),
-                           keypad.bottomAnchor.constraint(equalTo: safe.bottomAnchor), keypad.heightAnchor.constraint(equalTo: safe.heightAnchor, multiplier: 0.62)]
-        for v in [bar, session.screen, keypad] {
+                           keypad.topAnchor.constraint(equalTo: bar.bottomAnchor), keypad.bottomAnchor.constraint(equalTo: safe.bottomAnchor)]
+        for v in [bar, keypad] {
             constraints += [v.leadingAnchor.constraint(equalTo: safe.leadingAnchor), v.trailingAnchor.constraint(equalTo: safe.trailingAnchor)]
         }
         NSLayoutConstraint.activate(constraints)
@@ -49,6 +50,13 @@ final class RunViewController: UIViewController {
         NotificationCenter.default.addObserver(self, selector: #selector(update), name: Settings.changed, object: nil)
         update()
     }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        placeScreen()
+    }
+
+    private func placeScreen() { session.screen.frame = keypad.screenFrame.offsetBy(dx: keypad.frame.minX, dy: keypad.frame.minY) }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
@@ -71,6 +79,7 @@ final class RunViewController: UIViewController {
 
     @objc private func update() {
         keypad.saysKeyNames = Settings.keyNames == .always || (Settings.keyNames == .automatic && (Settings.keypadMode == .explore || Settings.readsScreen(session.phone)))
+        keypad.look = Settings.look
         keypad.mode = Settings.keypadMode
         keypad.updateMode()
         close.accessibilityLabel = L("run.stop")

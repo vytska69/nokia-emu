@@ -1,6 +1,6 @@
 import Foundation
 
-/// Where the keys are, in a unit square. The keys touch each other, so that a finger in the area is always on one.
+/// Where the keys are in the plain look, in a unit square, and their order in both looks (PhoneFront has the places on the real phone). The keys touch each other, so that a finger in the area is always on one.
 public struct KeypadLayout {
     public struct Slot {
         public let key: PhoneKey
