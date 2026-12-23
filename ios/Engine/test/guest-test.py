@@ -6,6 +6,7 @@ PROGRAM is engine_test (then NAME is jit and/or tcti) or a qemu-system-arm with 
 import os, re, struct, subprocess, sys, tempfile
 
 runs, program, names = int(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3:] or ['']
+os.environ.setdefault('NOKIA_ENGINE_DIR', os.path.dirname(program))
 here = os.path.dirname(os.path.abspath(__file__))
 folder = tempfile.mkdtemp()
 rom = os.path.join(folder, 'guest.rom')

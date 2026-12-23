@@ -25,6 +25,9 @@ for kind in $kinds; do
   fi
   ninja ${JOBS:+-j$JOBS} libqemu-arm-softmmu.$EXT > ninja.txt 2>&1 || { grep -A12 "error:\|FAILED" ninja.txt | head -60; exit 1; }
   cp libqemu-arm-softmmu.$EXT "$OUT/libNokia$kind.$EXT"
+  if [ $EXT = dylib ]; then     # the names that nokia_engine.c looks for on Apple systems, with NOKIA_ENGINE_DIR=OUT
+    mkdir -p "$OUT/Nokia$kind.framework" && ln -sf "../libNokia$kind.dylib" "$OUT/Nokia$kind.framework/Nokia$kind"
+  fi
 done
 cc -O2 -Wall -shared -fPIC -fvisibility=hidden $NAME -o "$OUT/libNokiaEngine.$EXT" "$HERE/ios/Engine/nokia_engine.c" $DL
 cc -O2 -Wall -I"$HERE/ios/Engine" -o "$OUT/engine_test" "$HERE/ios/Engine/test/engine_test.c" -L"$OUT" -lNokiaEngine -Wl,-rpath,"$OUT" -lm
