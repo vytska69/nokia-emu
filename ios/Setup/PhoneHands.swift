@@ -33,7 +33,20 @@ public struct Screen: Equatable {
         }
         return out
     }
-    public var highlighted: Line? { body.first { $0.isHighlighted } }
+    /// The selected entry. A pop-up menu stands over a list whose own selection may still be visible above it, so the lowest one counts;
+    /// of an entry with a number or a second line the line with the name.
+    public var highlighted: Line? {
+        var group: [Line] = [], after = false
+        for l in body {
+            if l.isHighlighted {
+                if after { group = [] }
+                group.append(l)
+                after = false
+            } else if !group.isEmpty { after = true }
+        }
+        return group.first { $0.text.count > 1 } ?? group.first
+    }
+    func softKeysAre(_ names: [String]) -> Bool { softKeys.left.map { names.contains($0) } ?? false }
     public var title: String? { lines.first { $0.frame.y < 30 && $0.frame.x < 100 && $0.fontSize > 12 }?.text }
     /// For the user, when the setup does not know what to do.
     public var spoken: String {

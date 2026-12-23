@@ -106,12 +106,13 @@ def main():
     parser.add_argument('--sound')
     parser.add_argument('--voice', help='name of the voice package on the card')
     parser.add_argument('--reader', help='name of the screen reader package on the card')
+    parser.add_argument('--done', action='append', default=[], help='package that is installed already')
     parser.add_argument('--steps')
     parser.add_argument('--pace', type=float, default=1, help='3 for a phone that is three times slower')
     parser.add_argument('--log', help='folder for a picture of every step (outside the repository)')
     args = parser.parse_args()
     qmp, sound, start = Qmp(args.socket), Sound(args.sound), time.time()
-    command = [str(program()), args.flash, args.phone, args.voice or '', args.reader or '', args.steps or '', str(args.pace)]
+    command = [str(program()), args.flash, args.phone, args.voice or '', args.reader or '', args.steps or '', str(args.pace), '|'.join(args.done)]
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     count = 0
     for line in child.stdout:

@@ -24,11 +24,15 @@ final class Link: PhoneLink {
 }
 
 let a = CommandLine.arguments
-let image = [UInt8](FileManager.default.contents(atPath: a[1])!)
-var pages: [UInt8] = []
-pages.reserveCapacity(image.count)
-for i in 0..<image.count / 2112 { pages += image[i * 2112..<i * 2112 + 2048] }
-guard let reader = FontScreenReader(flash: pages) else { print("no fonts in the flash image"); exit(2) }
+/// The flash image is large, so nothing of it stays but the letters.
+func makeReader(_ path: String) -> FontScreenReader? {
+    let image = [UInt8](FileManager.default.contents(atPath: path)!)
+    var pages: [UInt8] = []
+    pages.reserveCapacity(image.count)
+    for i in 0..<image.count / 2112 { pages += image[i * 2112..<i * 2112 + 2048] }
+    return FontScreenReader(flash: pages)
+}
+guard let reader = makeReader(a[1]) else { print("no fonts in the flash image"); exit(2) }
 let link = Link()
 
 func show() {
@@ -48,7 +52,8 @@ if !a[5].isEmpty {
         else if ["menu", "card", "installdate", "today"].contains(s) || s.hasPrefix("i=") {
             var plan = PhoneSetup.Plan()
             plan.reader = "x"
-            let setup = PhoneSetup(hands: hands, plan: plan) { link.say("step " + $0.lt) }
+            plan.done = Set(a[7].split(separator: "|").map(String.init))
+let setup = PhoneSetup(hands: hands, plan: plan) { link.say("step " + $0.lt) }
             setup.trace = { link.say("note " + $0) }
             do {
                 switch s {
@@ -72,6 +77,7 @@ hands.pace = Double(a[6]) ?? 1
 var plan = PhoneSetup.Plan()
 if !a[3].isEmpty { plan.voice = a[3] }
 if !a[4].isEmpty { plan.reader = a[4] }
+plan.done = Set(a[7].split(separator: "|").map(String.init))
 let setup = PhoneSetup(hands: hands, plan: plan) { link.say("step " + $0.lt + " / " + $0.en) }
 setup.trace = { link.say("note " + $0) }
 do { try setup.run() } catch SetupError.stuck(let m, let screen) {

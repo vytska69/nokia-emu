@@ -500,6 +500,9 @@ public final class FontScreenReader: ScreenReader {
                 pen = h.x + set.templates[h.t].advance
             }
             text = FontScreenReader.sortOutZeros(text).replacingOccurrences(of: "fI·", with: "ffi")      // f, f and i grown together
+            // The phone draws f and i together differently from the font in some sizes: the f is not found and the i has no dot. Neither
+            // Lithuanian nor English has a letter like that.
+            text = text.replacingOccurrences(of: "([\\p{L}]) ı", with: "$1fi", options: .regularExpression).replacingOccurrences(of: "ı", with: "i")
             var around: [UInt32: Int] = [:]
             for x in max(0, b.x - 1)..<min(frame.width, b.right + 1) {
                 for y in [max(0, b.y - 1), min(frame.height - 1, b.bottom)] { around[frame.pixels[y * frame.width + x], default: 0] += 1 }
@@ -552,5 +555,14 @@ public final class FontScreenReader: ScreenReader {
             marked = dark.count != bright.count ? (dark.count < bright.count ? dark : bright) : (isLight ? dark : bright)
         }
         for k in marked { l[k].isHighlighted = true }
+        // The choices of a setting (Mobile Speak's voices) stand in a pale box, and the bar of the chosen one is white.
+        let pale = bright.filter { l[$0].frame.x > 50 }
+        if pale.count >= 2, pale.count < 8, pale.allSatisfy({ abs(l[$0].frame.x - l[pale[0]].frame.x) <= 2 }) {
+            let white = pale.filter { light(l[$0].background) > 2450 }, rest = pale.filter { light(l[$0].background) <= 2450 }
+            if white.count == 1, let least = rest.map({ light(l[$0].background) }).min(), let most = rest.map({ light(l[$0].background) }).max(),
+               most - least < 60, 2550 - most > 150 {
+                for k in l.indices { l[k].isHighlighted = k == white[0] }
+            }
+        }
     }
 }
