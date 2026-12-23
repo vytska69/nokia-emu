@@ -50,10 +50,10 @@ for area, load in (('PASUBTOC', 0x103d0000), ('PAPUBKEYS', 0x103e8000)):
 open(out + '/images.bin', 'wb').write(table.ljust(0x200, b'\xff') + body)
 PY
 fi
-# The flash contents. The phone writes to it: delete flash.img and secure.key to start again as a new phone.
+# The flash contents. The phone writes to it: delete flash.img, secure.key and clock.txt to start again as a new phone.
 [ -f "$OUT/flash.img" ] || python3 -I "$HERE/tools/make-flash.py" "$FW" "$OUT/flash.img"
-# secure.key is the random key of this virtual phone; what the phone stores with it is in flash.img, so delete the two together.
+# secure.key is the random key of this virtual phone; what the phone stores with it is in flash.img, so delete them together. clock.txt is its clock.
 [ -z "${AUDIO:-}" ] || set -- -audiodev "$AUDIO,id=snd" "$@"
 [ -z "${CARD:-}" ] || set -- -drive "if=none,id=card,format=raw,file=$CARD" "$@"
-exec "$QEMU" -M "${MACHINE:-nokia-c5,secure-apps=on,secure-key=$OUT/secure.key${AUDIO:+,audiodev=snd}}" -kernel "$OUT/rom.bin" -initrd "$OUT/images.bin" -nographic -serial none -monitor none \
+exec "$QEMU" -M "${MACHINE:-nokia-c5,secure-apps=on,secure-key=$OUT/secure.key,clock=$OUT/clock.txt${AUDIO:+,audiodev=snd}}" -kernel "$OUT/rom.bin" -initrd "$OUT/images.bin" -nographic -serial none -monitor none \
   -drive if=none,id=flash,format=raw,file="$OUT/flash.img" -d unimp,guest_errors -D "$OUT/qemu.log" "$@"

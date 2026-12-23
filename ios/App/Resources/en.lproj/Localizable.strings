@@ -122,7 +122,12 @@
 "jit.on" = "On";
 "jit.off" = "Off";
 "jit.on.footer" = "The phone runs at full speed.";
-"jit.off.footer" = "The phone runs, but slower. Switch JIT on before starting the phone, for example with AltStore or StikDebug.";
+"jit.off.footer" = "The phone runs, but much slower. Switch JIT on before starting the phone: press Switch on with StikDebug.";
+"jit.off.script" = "The phone runs, but much slower. On this iPhone StikDebug has to run its script universal.js. The button Switch on with StikDebug asks for it.";
+"jit.ask" = "Switch on with StikDebug";
+"jit.isOn" = "Fast mode is on.";
+"jit.noStikDebug" = "StikDebug did not open";
+"jit.noStikDebug.text" = "Check that StikDebug is installed and up to date. To switch JIT on in StikDebug itself, open the menu of NokiaEmu there, choose Assign Script, then universal.js.";
 "battery" = "Use the iPhone's battery";
 "battery.footer" = "The phone shows the charge and the charging of the iPhone. When off, it shows a full battery.";
 "haptics" = "Vibrate on key presses";

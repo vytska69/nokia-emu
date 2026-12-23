@@ -215,7 +215,7 @@ final class StoreTests: XCTestCase {
     func testArguments() throws {
         let p = PhoneStore(phone: .c5, in: root.appendingPathComponent("a,b"))
         let a = p.arguments(battery: 42, charging: true)
-        XCTAssertTrue(a.contains { $0.contains("a,,b/c5-00/secure.key,audiodev=snd,battery=42,charging=on") })
+        XCTAssertTrue(a.contains { $0.contains("a,,b/c5-00/secure.key,clock=") && $0.contains("a,,b/c5-00/clock.txt,audiodev=snd,battery=42,charging=on") })
         XCTAssertFalse(a.contains { $0.contains("card.img") })
         XCTAssertEqual(a[a.firstIndex(of: "-kernel")! + 1], p.rom.path)
     }

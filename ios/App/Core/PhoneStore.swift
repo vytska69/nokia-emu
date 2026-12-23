@@ -1,7 +1,7 @@
 import Foundation
 
-/// The files of one phone. Names are those of scripts/run-c5.sh. flash.img is what the phone has written and secure.key belongs to it:
-/// the two are only ever copied, restored and deleted together.
+/// The files of one phone. Names are those of scripts/run-c5.sh. flash.img is what the phone has written; secure.key and clock.txt, its
+/// clock, belong to it: they are only ever copied, restored and deleted together.
 public struct PhoneStore {
     public let phone: Phone
     public let folder: URL
@@ -15,6 +15,7 @@ public struct PhoneStore {
     public var images: URL { folder.appendingPathComponent("images.bin") }
     public var flash: URL { folder.appendingPathComponent("flash.img") }
     public var key: URL { folder.appendingPathComponent("secure.key") }
+    public var clock: URL { folder.appendingPathComponent("clock.txt") }
     public var card: URL { folder.appendingPathComponent("card.img") }
     /// The phone's fonts, kept for reading its screen.
     static let fontFolder = "fonts"
@@ -54,7 +55,7 @@ public struct PhoneStore {
         try files.createDirectory(at: new, withIntermediateDirectories: true)
         try files.createDirectory(at: target, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: new) }
-        let names = ["flash.img", "secure.key"]
+        let names = ["flash.img", "secure.key", "clock.txt"]
         for name in names where exists(source.appendingPathComponent(name)) {
             try files.copyItem(at: source.appendingPathComponent(name), to: new.appendingPathComponent(name))
         }
@@ -84,7 +85,7 @@ public struct PhoneStore {
 
     public func arguments(battery: Int, charging: Bool, options: Options = Options()) -> [String] {
         func q(_ url: URL) -> String { url.path.replacingOccurrences(of: ",", with: ",,") }     // a comma ends a QEMU option
-        var a = ["nokia", "-M", "nokia-c5,secure-apps=on,secure-key=\(q(key)),audiodev=snd,battery=\(battery),charging=\(charging ? "on" : "off")",
+        var a = ["nokia", "-M", "nokia-c5,secure-apps=on,secure-key=\(q(key)),clock=\(q(clock)),audiodev=snd,battery=\(battery),charging=\(charging ? "on" : "off")",
                  "-audiodev", "\(options.audioDriver),id=snd",
                  "-kernel", rom.path, "-initrd", images.path, "-display", "none", "-serial", "none", "-monitor", "none",
                  "-drive", "if=none,id=flash,format=raw,file=\(q(flash))"]

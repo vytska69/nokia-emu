@@ -1315,12 +1315,123 @@ static void c5_set_charging(Object *obj, bool value, Error **errp)
     }
 }
 
+/*
+ * Clock of the power ASIC (hal_rtc_if.c, RM-645 071.005: read 0xc633d1c4, clear the days 0xc633d31c), as in Nokia's older Retu:
+ * register 3 holds days 15:8 and seconds 5:0, register 4 hours 12:8 and minutes 5:0. It only counts, also while the phone is off;
+ * the phone keeps the date that belongs to day 0 in its flash. 255 days are refused by the software (0xc633d1e4), so the count stops
+ * there.
+ *
+ * Register 5 is the alarm, hours 12:8 and minutes 5:0, 61 = none. With bit 15 set the same fields set the clock instead (0xc633d242; the
+ * alarm is 0xc633d2b0); the seconds are assumed to start at 0 then. The software changes single fields by reading and writing the
+ * whole register, so a write that changes bit 15 is assumed to leave the times alone. Register 6 is the calibration. At the start the
+ * software compares the alarm and the calibration with its copy in the flash (0xc633b8c6); if they differ, the clock was without
+ * power, and the phone asks for the date. The alarm does not ring.
+ *
+ * -M nokia-c5,clock=FILE keeps all this while the emulator is off: the moment of day 0 (host time in seconds), register 5 and the
+ * calibration. Without it the clock starts with QEMU.
+ */
+#define C5_ASIC_DAYS    3
+#define C5_ASIC_HOURS   4
+#define C5_ASIC_ALARM   5
+#define C5_ASIC_CALIB   6
+#define C5_ALARM_TIME   0x1f3f
+static struct {
+    char *file;
+    int64_t zero;                              /* 0 = not read yet */
+    unsigned time[2], control, calibration;           /* time: the alarm, the time last set */
+} c5_rtc;
+
+static void c5_rtc_save(void)
+{
+    if (c5_rtc.file) {
+        FILE *f = fopen(c5_rtc.file, "w");
+        if (!f || fprintf(f, "%" PRId64 " %x %x %x %x\n", c5_rtc.zero, c5_rtc.time[0], c5_rtc.time[1], c5_rtc.control,
+                          c5_rtc.calibration) < 0) {
+            warn_report_once("nokia-c5: the clock cannot be kept in %s", c5_rtc.file);
+        }
+        if (f) {
+            fclose(f);
+        }
+    }
+}
+
+static int64_t c5_rtc_seconds(void)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_HOST) / 1000;
+    if (!c5_rtc.zero && c5_rtc.file) {
+        g_autofree char *text = NULL;
+        if (g_file_get_contents(c5_rtc.file, &text, NULL, NULL) &&
+            sscanf(text, "%" SCNd64 " %x %x %x %x", &c5_rtc.zero, &c5_rtc.time[0], &c5_rtc.time[1], &c5_rtc.control,
+                   &c5_rtc.calibration) != 5) {
+            c5_rtc.zero = 0;
+        }
+    }
+    if (c5_rtc.zero <= 0 || c5_rtc.zero > now) {
+        c5_rtc.zero = now;
+        c5_rtc_save();
+    }
+    return MIN(now - c5_rtc.zero, 255 * 86400);
+}
+
+static uint16_t c5_rtc_access(uint32_t number, bool write, uint16_t data)
+{
+    int64_t t = c5_rtc_seconds();
+    bool set = c5_rtc.control & 0x8000;
+    if (write && number == C5_ASIC_DAYS && t / 86400 != data >> 8) {     /* the time of the day goes on */
+        c5_rtc.zero += (t / 86400 - (data >> 8)) * 86400;
+        t = c5_rtc_seconds();
+        c5_rtc_save();
+    } else if (write && number == C5_ASIC_CALIB && data != c5_rtc.calibration) {
+        c5_rtc.calibration = data;
+        c5_rtc_save();
+    } else if (write && number == C5_ASIC_ALARM) {
+        unsigned old = c5_rtc.control | c5_rtc.time[set];
+        if (set == !!(data & 0x8000)) {
+            c5_rtc.time[set] = data & C5_ALARM_TIME;
+            if (set) {
+                c5_rtc.zero += t % 86400 - ((data >> 8 & 0x1f) * 3600 + (data & 0x3f) * 60);
+            }
+        }
+        c5_rtc.control = data & ~C5_ALARM_TIME;
+        if (set || data != old) {
+            c5_rtc_save();
+        }
+        set = c5_rtc.control & 0x8000;
+    }
+    switch (number) {
+    case C5_ASIC_DAYS:
+        return t / 86400 << 8 | t % 60;
+    case C5_ASIC_HOURS:
+        return t / 3600 % 24 << 8 | t / 60 % 60;
+    case C5_ASIC_ALARM:
+        return c5_rtc.control | c5_rtc.time[set];
+    }
+    return c5_rtc.calibration;
+}
+
+static char *c5_get_clock_file(Object *obj, Error **errp)
+{
+    return g_strdup(c5_rtc.file);
+}
+
+static void c5_set_clock_file(Object *obj, const char *value, Error **errp)
+{
+    g_free(c5_rtc.file);
+    c5_rtc.file = g_strdup(value);
+}
+
 static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
 {
     uint16_t *reg = &c5_cbus[(command >> 6) & 7][command & 0x1f];
+    if (((command >> 6) & 7) == 1 && (command & 0x1f) >= C5_ASIC_DAYS && (command & 0x1f) <= C5_ASIC_CALIB) {
+        *reg = c5_rtc_access(command & 0x1f, write, data);
+    }
     qemu_log_mask(LOG_UNIMP, "cbus: %s %u.%02x %04x\n", write ? "write" : "read ", (command >> 6) & 7, command & 0x1f,
                   write ? data & 0xffff : *reg);
     uint32_t device = (command >> 6) & 7, number = command & 0x1f;
+    if (device == 1 && number >= C5_ASIC_DAYS && number <= C5_ASIC_CALIB) {
+        return *reg;
+    }
     if (write && number == C5_ASIC_ISR && (device == 1 || device == 2)) {
         *reg &= ~data;                         /* writing 1 clears: the handler acknowledges one source this way (0xc63eac8a) */
         c5_gpio_update();
@@ -3073,6 +3184,63 @@ static const struct { void *at; size_t size; } c5_state[] = {
 };
 static void *c5_first_state[ARRAY_SIZE(c5_state)];
 
+/*
+ * What the phone's PMM loader (0xc6604 in the flash of RM-645 061.005, "Copy PMM data to SDRAM") does before the start: it copies the
+ * sectors of partition 10 to the RAM drive (record 0x1a), where the cellular software has its settings: the date, among others. It
+ * writes changes to both, but never reads the flash itself. So without this it began with empty settings each time.
+ *
+ * The partition table is in one of the last two blocks (tools/make-flash.py, block_manager). The layout of a partition was read from
+ * the driver's STL_Format (0x800b6fec) and from what it wrote, and gives back what the RAM drive held. A unit is two blocks, written
+ * page 0, 0 of the second block, 1, 1 ... Page 0 is its head: +0x10 "XSR3", then 0xccdcaca7 when in use, +0x18 its logical
+ * unit of 504 sectors, +0x20 its age. Bytes 2 and 3 of a sector's spare area are its number, counted from that unit; the last one written
+ * in the youngest unit counts. Sectors never written are left 0, which the software takes for an empty drive.
+ */
+#define C5_PMM_PARTITION 10
+#define C5_STL_SECTORS   504
+static void c5_load_settings(void)
+{
+    g_autofree uint8_t *page = g_malloc(C5_NAND_PAGE);
+    uint32_t first = 0, count = 0;
+    for (int block = C5_NAND_BLOCKS - 1; block >= C5_NAND_BLOCKS - 2 && !count; block--) {
+        c5_nand_page(block, 0, page, false);
+        if (!memcmp(page, "LOCKPCHD", 8) && !memcmp(page + 1024, "XSRPARTI", 8)) {
+            for (uint32_t n = 0; n < MIN(ldl_le_p(page + 1024 + 12), 31); n++) {
+                if (ldl_le_p(page + 1040 + 16 * n) == C5_PMM_PARTITION) {
+                    first = ldl_le_p(page + 1040 + 16 * n + 8);
+                    count = ldl_le_p(page + 1040 + 16 * n + 12);
+                }
+            }
+        }
+    }
+    if (!count || first >= C5_NAND_BLOCKS || count > C5_NAND_BLOCKS - first) {
+        return;
+    }
+    uint8_t *drive = (uint8_t *)memory_region_get_ram_ptr(current_machine->ram) + (C5_RAMDRIVE - C5_SDRAM_BASE);
+    g_autofree int64_t *age = g_new(int64_t, C5_RAMDRIVE_SIZE / 512);         /* of the unit a sector came from */
+    for (int n = 0; n < C5_RAMDRIVE_SIZE / 512; n++) {
+        age[n] = -1;
+    }
+    for (uint32_t unit = first; unit + 1 < first + count; unit += 2) {
+        c5_nand_page(unit, 0, page, false);
+        if (memcmp(page + 0x10, "XSR3\xa7\xac\xad\xcc", 8)) {
+            continue;
+        }
+        uint64_t base = (uint64_t)ldl_le_p(page + 0x18) * C5_STL_SECTORS;
+        uint32_t young = ldl_le_p(page + 0x20);
+        for (int n = 2; n < 2 * C5_NAND_PAGES; n++) {
+            c5_nand_page(unit + n % 2, n / 2, page, false);
+            for (int s = 0; s < 4; s++) {
+                uint32_t number = lduw_le_p(page + 2048 + 16 * s + 2);
+                uint64_t to = base + number;
+                if (number != 0xffff && to < C5_RAMDRIVE_SIZE / 512 && young >= age[to]) {
+                    memcpy(drive + 512 * to, page + 512 * s, 512);
+                    age[to] = young;
+                }
+            }
+        }
+    }
+}
+
 static void c5_reset(void *opaque)
 {
 #ifdef CPU_CLOCK_HAS_RATE
@@ -3106,6 +3274,7 @@ static void c5_reset(void *opaque)
     memset(c5_nand.spare, 0, sizeof(c5_nand.spare));
     memset(c5_nand.regs, 0, sizeof(c5_nand.regs));
     c5_nand_reset();
+    c5_load_settings();
     if (c5_mmc.card) {
         device_cold_reset(DEVICE(c5_mmc.card));
     }
@@ -3422,6 +3591,9 @@ static void nokia_c5_machine_init(MachineClass *mc)
     object_class_property_add_bool(OBJECT_CLASS(mc), "secure-apps", c5_get_secure_apps, c5_set_secure_apps);
     object_class_property_set_description(OBJECT_CLASS(mc), "secure-apps",
         "run the secure applications of the firmware with this virtual phone's own key and store (default off)");
+    object_class_property_add_str(OBJECT_CLASS(mc), "clock", c5_get_clock_file, c5_set_clock_file);
+    object_class_property_set_description(OBJECT_CLASS(mc), "clock",
+        "file that keeps the phone's clock while it is off (default: the clock starts with QEMU)");
     object_class_property_add_str(OBJECT_CLASS(mc), "secure-key", c5_get_secure_key, c5_set_secure_key);
     object_class_property_set_description(OBJECT_CLASS(mc), "secure-key",
         "file with this virtual phone's random key, made at the first start (default: a new key for every run)");

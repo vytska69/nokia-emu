@@ -50,7 +50,52 @@ final class PhoneViewController: FormViewController, UIDocumentPickerDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
     }
 
-    @objc private func cameBack() { if viewIfLoaded?.window != nil, presentedViewController == nil { reload() } }
+    private var isShown: Bool { viewIfLoaded?.window != nil && presentedViewController == nil }
+
+    @objc private func cameBack() {
+        guard isShown else { return }
+        reload()
+        #if !NOKIA_FAKE_ENGINE
+        if askedForJIT { waitForJIT(20) }
+        #endif
+    }
+
+    #if !NOKIA_FAKE_ENGINE
+    private var askedForJIT = false
+
+    /// StikDebug has to run its script universal.js for this app: from iOS 26 on code only runs in memory that the script prepares. By
+    /// itself it chooses scripts for apps it knows. The address is the one of its HomeView.swift (github.com/StephenDev0/StikDebug).
+    private func askForJIT() {
+        var address = URLComponents()
+        (address.scheme, address.host) = ("stikdebug", "enable-jit")
+        address.queryItems = [URLQueryItem(name: "bundle-id", value: Bundle.main.bundleIdentifier),
+                              URLQueryItem(name: "pid", value: String(getpid())), URLQueryItem(name: "script-name", value: "universal.js")]
+        guard let url = address.url else { return }
+        UIApplication.shared.open(url) { [weak self] opened in
+            self?.askedForJIT = opened
+            if !opened { self?.tell(L("jit.noStikDebug"), L("jit.noStikDebug.text")) }
+        }
+    }
+
+    /// The debugger may come some seconds after the app is back on the screen.
+    private func waitForJIT(_ seconds: Int) {
+        guard askedForJIT, isShown, !isStarted, seconds > 0 else { return }
+        if QemuEngine.shared.isJITAvailable {
+            askedForJIT = false
+            reload()
+            announcer.status(L("jit.isOn"))
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.waitForJIT(seconds - 1) }
+        }
+    }
+
+    private var jitSection: Section {
+        if QemuEngine.shared.isJITAvailable { return Section(nil, footer: L("jit.on.footer"), [.text(L("jit"), L("jit.on"))]) }
+        let why = QemuEngine.shared.lastError
+        let footer = why.contains("universal.js") ? L("jit.off.script") : L("jit.off.footer") + (why.isEmpty ? "" : "\n\(why)")
+        return Section(nil, footer: footer, [.text(L("jit"), L("jit.off")), .action(L("jit.ask")) { [weak self] in self?.askForJIT() }])
+    }
+    #endif
 
     override func makeSections() -> [Section] {
         let ready = store.isReady, started = isStarted
@@ -58,10 +103,7 @@ final class PhoneViewController: FormViewController, UIDocumentPickerDelegate {
             .action(L(started ? "phone.return" : "phone.start"), enabled: ready) { [weak self] in self?.start() },
         ])]
         #if !NOKIA_FAKE_ENGINE
-        if !started {
-            let fast = QemuEngine.shared.isJITAvailable
-            sections.append(Section(nil, footer: L(fast ? "jit.on.footer" : "jit.off.footer"), [.text(L("jit"), L(fast ? "jit.on" : "jit.off"))]))
-        }
+        if !started { sections.append(jitSection) }
         #endif
         let version = Importer(folder: store.folder).prepared?.version
         sections.append(Section(L("firmware"), footer: L("firmware.footer"), [

@@ -32,7 +32,7 @@ public struct Importer {
     }
 
     /// - model: for firmware whose file names do not say it.
-    /// - replace: a phone that is in the folder already is erased, with everything stored in it (and its secure.key). Only at the very end:
+    /// - replace: a phone that is in the folder already is erased, with everything stored in it (and its secure.key and clock.txt). Only at the very end:
     ///   an import that fails or is cancelled leaves it as it was.
     /// - progress: at most about a hundred calls and one for each stage.
     @discardableResult
@@ -106,7 +106,7 @@ public struct Importer {
             if isCancelled() { throw ImportError.cancelled }
             let phone = PreparedPhone(model: model, version: package.version, files: package.files.map { $0.file.name })
             do {
-                for name in [Importer.record, "secure.key"] + Importer.outputs {
+                for name in [Importer.record, "secure.key", "clock.txt"] + Importer.outputs {
                     let url = folder.appendingPathComponent(name)
                     if manager.fileExists(atPath: url.path) { try manager.removeItem(at: url) }
                 }

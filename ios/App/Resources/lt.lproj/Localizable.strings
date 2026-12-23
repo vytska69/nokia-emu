@@ -122,7 +122,12 @@
 "jit.on" = "Įjungtas";
 "jit.off" = "Išjungtas";
 "jit.on.footer" = "Telefonas veiks visu greičiu.";
-"jit.off.footer" = "Telefonas veiks, bet lėčiau. JIT įjunkite prieš paleisdami telefoną, pavyzdžiui, su AltStore arba StikDebug.";
+"jit.off.footer" = "Telefonas veiks, bet daug lėčiau. JIT įjunkite prieš paleisdami telefoną: spauskite „Įjungti su StikDebug“.";
+"jit.off.script" = "Telefonas veiks, bet daug lėčiau. Šiam iPhone reikia, kad StikDebug paleistų scenarijų „universal.js“. Mygtukas „Įjungti su StikDebug“ jį nurodo pats.";
+"jit.ask" = "Įjungti su StikDebug";
+"jit.isOn" = "Greitasis režimas įjungtas.";
+"jit.noStikDebug" = "StikDebug neatsidarė";
+"jit.noStikDebug.text" = "Patikrinkite, ar StikDebug įdiegta ir nauja. Jei JIT įjungiate pačioje StikDebug, programos meniu ties „NokiaEmu“ pasirinkite „Assign Script“, tada „universal.js“.";
 "battery" = "Naudoti iPhone bateriją";
 "battery.footer" = "Telefonas rodo iPhone baterijos lygį ir įkrovimą. Išjungus rodoma pilna baterija.";
 "haptics" = "Vibracija spaudžiant";

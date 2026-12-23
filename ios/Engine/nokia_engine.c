@@ -94,11 +94,17 @@ static bool traced(void)
     return !sysctl(mib, 4, &info, &size, NULL, 0) && (info.kp_proc.p_flag & P_TRACED);
 }
 
-/* A15 / M2 and newer have the Trusted Execution Monitor; since iOS 26 it only accepts code pages that a debugger prepares. */
+/*
+ * A15 / M2 and newer have the Trusted Execution Monitor; since iOS 26 it only accepts code pages that a debugger prepares. From iOS 27 on
+ * StikDebug takes nearly every device for one that needs this.
+ */
 static bool has_txm(void)
 {
     struct utsname name;
     int major = 0, minor = 0;
+    if (__builtin_available(iOS 27, *)) {
+        return true;
+    }
     if (uname(&name)) {
         return true;
     }
