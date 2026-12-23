@@ -36,6 +36,8 @@
 #include "qemu/host-utils.h"
 #include "exec/address-spaces.h"
 #include "sysemu/block-backend.h"
+#include "sysemu/reset.h"
+#include "sysemu/runstate.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "ui/input.h"
@@ -2503,6 +2505,11 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     value = i2c;
     uint32_t gpio = value;
     c5_gpio_access(addr & ~3, true, &gpio);
+    if (addr == 0x20033114 && (value & 1)) {
+        /* hw_reset_generate() of the cellular software: a new language, a crash. The phone starts again. */
+        qemu_log_mask(LOG_UNIMP, "the phone resets itself\n");
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    }
     if (addr == 0x200336a0) {
         if (value & 0x40000) {
             c5_set_irq(0x114, false);
@@ -2548,17 +2555,29 @@ static const MemoryRegionOps c5_window_ops = {
     .valid.max_access_size = 4,
 };
 
-static void c5_window_init(const char *name, hwaddr base, uint64_t size)
+static C5Window *c5_window[ARRAY_SIZE(c5_windows)];
+
+static void c5_window_reset(int n)
 {
-    C5Window *w = g_new0(C5Window, 1);
+    hwaddr base = c5_windows[n].base;
+    memset(c5_window[n]->regs, 0, c5_windows[n].size);
+    if (base <= 0x20032604 && 0x20032604 - base < c5_windows[n].size) {
+        /* The power resource manager starts out assuming PLL 1; the loader must have set it to one of the levels. */
+        c5_window[n]->regs[(0x20032604 - base) >> 2] = C5_PLL(82, 6);
+    }
+}
+
+static void c5_window_init(int n)
+{
+    const char *name = c5_windows[n].name;
+    hwaddr base = c5_windows[n].base;
+    uint64_t size = c5_windows[n].size;
+    C5Window *w = c5_window[n] = g_new0(C5Window, 1);
     w->name = name;
     w->base = base;
     w->regs = g_new0(uint32_t, size / 4);
     w->seen = g_new0(uint8_t, size / 4);
-    if (base <= 0x20032604 && 0x20032604 - base < size) {
-        /* The power resource manager starts out assuming PLL 1; the loader must have set it to one of the levels. */
-        w->regs[(0x20032604 - base) >> 2] = C5_PLL(82, 6);
-    }
+    c5_window_reset(n);
     memory_region_init_io(&w->mr, NULL, &c5_window_ops, w, name, size);
     memory_region_add_subregion(get_system_memory(), base, &w->mr);
 }
@@ -2918,6 +2937,59 @@ static void c5_ignore_startup_check(void)
     stw_le_p(at + 8, 0x2100);                              /* movs r1,#0 */
 }
 
+/*
+ * Reset of the machine. The state below goes back to what it was when the phone was first switched on; the images, the records and
+ * the L2 controller are reset by QEMU. SDRAM is cleared: with the old contents the cellular software sometimes crashed at the
+ * start. On the phone the loader, which is not run here, may do this. That the energy management ASIC goes back to its first state
+ * too is assumed. The battery, the card in the slot and this phone's random key stay.
+ */
+#define C5_STATE(x) { &(x), sizeof(x) }
+static const struct { void *at; size_t size; } c5_state[] = {
+    C5_STATE(c5_intc), C5_STATE(c5_swi), C5_STATE(c5_pcm_event), C5_STATE(c5_timer), C5_STATE(c5_pll1_off), C5_STATE(c5_slaves),
+    C5_STATE(c5_i2c), C5_STATE(c5_cbus), C5_STATE(c5_keys_down), C5_STATE(c5_gpio_level), C5_STATE(c5_gpio_out), C5_STATE(c5_gpio),
+    C5_STATE(c5_sem_taken), C5_STATE(c5_sham), C5_STATE(c5_dss), C5_STATE(c5_vrfb), C5_STATE(c5_gdma), C5_STATE(c5_mmc),
+    C5_STATE(c5_sdma), C5_STATE(c5_secure_arguments), C5_STATE(c5_secure_result), C5_STATE(c5_secure_reply), C5_STATE(c5_pa),
+    C5_STATE(pa),
+};
+static void *c5_first_state[ARRAY_SIZE(c5_state)];
+
+static void c5_reset(void *opaque)
+{
+    for (int n = 0; n <= C5_NTIMER; n++) {
+        timer_del(c5_timer[n].timer);
+    }
+    timer_del(c5_dsp_timer);
+    timer_del(c5_dss.frame);
+    c5_tone_stop();
+    for (int n = 0; n < 4; n++) {
+        c5_pcm_stop(n);
+    }
+    if (pa.sha) {
+        g_checksum_free(pa.sha);
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(c5_state); i++) {
+        if (!c5_first_state[i]) {
+            c5_first_state[i] = g_memdup2(c5_state[i].at, c5_state[i].size);
+        }
+        memcpy(c5_state[i].at, c5_first_state[i], c5_state[i].size);
+    }
+    for (int i = 0; i < ARRAY_SIZE(c5_windows); i++) {
+        c5_window_reset(i);
+    }
+    memset(memory_region_get_ram_ptr(&c5.sram), 0, C5_SRAM_SIZE);
+    memset(memory_region_get_ram_ptr(current_machine->ram), 0, current_machine->ram_size);     /* QEMU loads the images again after this */
+    memset(c5_nand.ram, 0, sizeof(c5_nand.ram));
+    memset(c5_nand.spare, 0, sizeof(c5_nand.spare));
+    memset(c5_nand.regs, 0, sizeof(c5_nand.regs));
+    c5_nand_reset();
+    if (c5_mmc.card) {
+        device_cold_reset(DEVICE(c5_mmc.card));
+    }
+    cpu_reset(first_cpu);
+    qemu_set_irq(c5_intc.cpu_irq, 0);
+    c5_gpio_update();
+}
+
 static void nokia_c5_init(MachineState *machine)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -2966,7 +3038,7 @@ static void nokia_c5_init(MachineState *machine)
     c5_mmc_init();
 
     for (size_t i = 0; i < ARRAY_SIZE(c5_windows); i++) {
-        c5_window_init(c5_windows[i].name, c5_windows[i].base, c5_windows[i].size);
+        c5_window_init(i);
     }
 
     /*
@@ -3043,6 +3115,7 @@ static void nokia_c5_init(MachineState *machine)
 
     c5_pa_init();
     c5_keypad_init(machine->kernel_filename);
+    qemu_register_reset(c5_reset, NULL);
 
     /* The loader stub: L2 Aux Control and enable, MVBAR (the monitor below), r2 = record list, r0 = r1 = r3 = 0, then the ROM. */
     static uint8_t stub[0x44];
