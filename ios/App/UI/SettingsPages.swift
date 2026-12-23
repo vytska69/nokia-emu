@@ -57,6 +57,49 @@ final class HelpViewController: FormViewController {
     override var pageTitle: String { L("help") }
 
     override func makeSections() -> [Section] {
-        ["start", "screen", "keypad", "speak", "keyboard", "save"].map { Section(L("help.\($0)"), [.text(L("help.\($0).text"))]) }
+        ["start", "prepare", "screen", "keypad", "speak", "keyboard", "save"].map { Section(L("help.\($0)"), [.text(L("help.\($0).text"))]) }
+    }
+}
+
+/// The files of ios/Licenses: the offer of the source code and the licences of everything in the app.
+final class LicencesViewController: FormViewController {
+    override var pageTitle: String { L("licences") }
+
+    private static var files: [URL] {
+        (Bundle.main.urls(forResourcesWithExtension: "txt", subdirectory: "Licenses") ?? []).sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+    private static func text(_ file: URL) -> String { (try? String(contentsOf: file, encoding: .utf8)) ?? "" }
+
+    override func makeSections() -> [Section] {
+        let isAbout = { (file: URL) in file.lastPathComponent == "README.txt" }
+        // one element for each paragraph, so that VoiceOver can go through them
+        let about = Self.files.first(where: isAbout).map { Self.text($0).components(separatedBy: "\n\n").filter { !$0.isEmpty } } ?? []
+        return [Section(nil, about.map { .text($0.trimmingCharacters(in: .newlines)) }), Section(nil, Self.files.filter { !isAbout($0) }.map { file in
+            let name = file.deletingPathExtension().lastPathComponent
+            return .link(name) { [weak self] in self?.navigationController?.pushViewController(TextViewController(name, Self.text(file)), animated: true) }
+        })]
+    }
+}
+
+/// A long English text.
+final class TextViewController: UIViewController {
+    private let text: String
+
+    init(_ title: String, _ text: String) {
+        self.text = text
+        super.init(nibName: nil, bundle: nil)
+        self.title = title
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func loadView() {
+        let page = UITextView()
+        page.isEditable = false
+        page.font = .preferredFont(forTextStyle: .body)
+        page.adjustsFontForContentSizeCategory = true
+        page.textColor = .label
+        page.text = text
+        page.accessibilityLanguage = "en-US"
+        view = page
     }
 }

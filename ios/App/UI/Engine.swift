@@ -13,6 +13,8 @@ protocol PhoneEngine: AnyObject {
     func setBattery(percent: Int, charging: Bool)
     func pause(_ paused: Bool)                  // true: returns when flash and card are written
     func quit()                                 // the same
+    func restart()
+    var isFast: Bool { get }                    // after start: whether the phone runs at full speed
 }
 
 #if !NOKIA_FAKE_ENGINE
@@ -47,6 +49,8 @@ final class QemuEngine: PhoneEngine {
     func setBattery(percent: Int, charging: Bool) { nokia_set_battery(Int32(percent), charging) }
     func pause(_ paused: Bool) { nokia_pause(paused) }
     func quit() { nokia_quit() }
+    func restart() { nokia_restart() }
+    var isFast: Bool { nokia_engine_name().map { String(cString: $0) == "jit" } ?? false }
 }
 #endif
 
@@ -78,6 +82,8 @@ final class FakeEngine: PhoneEngine {
     func setBattery(percent: Int, charging: Bool) {}
     func pause(_ paused: Bool) {}
     func quit() { onExit?(0, "") }
+    func restart() {}
+    let isFast = true
 
     private func draw() {
         var picture = [UInt32](repeating: 0xff10_2040, count: 240 * 320)

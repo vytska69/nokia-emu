@@ -71,6 +71,9 @@ NOKIA_API void nokia_set_engine(const char *name);
 /* "jit" or "tcti" after nokia_start, "" before. */
 NOKIA_API const char *nokia_engine_name(void);
 
+/* Reset the phone, as if its battery was taken out and put back. What it has written to its flash stays. The process goes on. */
+NOKIA_API void nokia_restart(void);
+
 /* The phone ended: status 0 after nokia_quit or when the phone was switched off, otherwise an error with a message in English. */
 NOKIA_API void nokia_set_exit_callback(void (*cb)(int status, const char *message, void *ctx), void *ctx);
 

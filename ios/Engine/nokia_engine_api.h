@@ -32,9 +32,10 @@ typedef struct NokiaEngineApi {
     void (*battery)(int percent, bool charging);
     void (*pause)(bool paused);                      /* returns when done, 3 s at most */
     void (*quit)(void);                              /* asks only; ended() follows */
+    void (*restart)(void);                           /* the phone's reset; asks only */
 } NokiaEngineApi;
 
-#define NOKIA_ENGINE_API_VERSION 1
+#define NOKIA_ENGINE_API_VERSION 2
 
 const NokiaEngineApi *nokia_engine_get_api(void);
 

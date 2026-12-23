@@ -34,6 +34,8 @@ public final class PhoneSetup {
     let plan: Plan
     let tell: (SetupMessage) -> Void
     public var trace: (String) -> Void = { _ in }
+    /// A package is in the phone now; a later run can leave it out (Plan.done).
+    public var installed: (String) -> Void = { _ in }
     private var calendar: Calendar = { var c = Calendar(identifier: .gregorian); c.timeZone = .current; return c }()
     /// The date that the date question gets; changes during the setup.
     private var wanted: Date
@@ -480,6 +482,7 @@ public final class PhoneSetup {
         try goIdle()
         if !showsDate(wanted) { try setClock(to: wanted) }
         try again { try self.installOnce(name) }
+        installed(name)
     }
 
     private func installOnce(_ name: String) throws {

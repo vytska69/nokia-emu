@@ -193,6 +193,11 @@ static void nokia_quit(void)
     qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
 }
 
+static void nokia_restart(void)
+{
+    qemu_system_reset_request(SHUTDOWN_CAUSE_HOST_UI);
+}
+
 static void nokia_run(int argc, char **argv, const NokiaEngineHooks *hooks)
 {
     nokia_hooks = *hooks;
@@ -216,6 +221,7 @@ static const NokiaEngineApi nokia_api = {
     .battery = nokia_battery,
     .pause = nokia_pause,
     .quit = nokia_quit,
+    .restart = nokia_restart,
 };
 
 const NokiaEngineApi *nokia_engine_get_api(void)

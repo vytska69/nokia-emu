@@ -5,6 +5,7 @@ final class RunViewController: UIViewController {
     private let session: PhoneSession
     private let keypad: KeypadView
     private let close = UIButton(type: .system), pause = UIButton(type: .system), mode = UIButton(type: .system), settings = UIButton(type: .system)
+    private let panel = PreparationPanel()
     private var typed: [Int: PhoneKey] = [:]    // keys of the external keyboard that are down
 
     init(_ session: PhoneSession) {
@@ -45,8 +46,13 @@ final class RunViewController: UIViewController {
             constraints += [v.leadingAnchor.constraint(equalTo: safe.leadingAnchor), v.trailingAnchor.constraint(equalTo: safe.trailingAnchor)]
         }
         NSLayoutConstraint.activate(constraints)
-        view.accessibilityElements = [session.screen, keypad, close, pause, mode, settings]
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        panel.onCancel = { [session] in session.preparation?.cancel() }
+        view.addSubview(panel)                  // over the keys
+        NSLayoutConstraint.activate([panel.leadingAnchor.constraint(equalTo: view.leadingAnchor), panel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                                     panel.bottomAnchor.constraint(equalTo: view.bottomAnchor), panel.heightAnchor.constraint(equalTo: view.heightAnchor, multiplier: 0.5)])
         session.onStateChange = { [weak self] in self?.stateChanged() }
+        preparationChanged()
         NotificationCenter.default.addObserver(self, selector: #selector(update), name: Settings.changed, object: nil)
         update()
     }
@@ -112,6 +118,42 @@ final class RunViewController: UIViewController {
         present(alert, animated: true)
     }
 
+    // MARK: preparation
+
+    func prepare(_ plan: PhoneSetup.Plan) {
+        session.prepare(plan)
+        preparationChanged()
+    }
+
+    /// While the app presses the keys the user cannot; he hears what is going on and can stop it.
+    private func preparationChanged() {
+        guard isViewLoaded else { return }
+        session.preparation?.onChange = { [weak self] in self?.preparationChanged() }
+        let isWorking = session.preparation?.isWorking == true, wasShown = !panel.isHidden
+        panel.isHidden = !isWorking
+        keypad.isUserInteractionEnabled = !isWorking
+        if isWorking { panel.show(session.preparation!.step) }
+        if isWorking != wasShown || view.accessibilityElements == nil {
+            view.accessibilityElements = isWorking ? [panel, close, pause] : [session.screen, keypad, close, pause, mode, settings]
+            [mode, settings].forEach { $0.isEnabled = !isWorking }
+            UIAccessibility.post(notification: .screenChanged, argument: isWorking ? panel.text : session.screen)
+        }
+        guard !isWorking, wasShown, let preparation = session.preparation else { return }
+        session.preparationEnded()
+        guard case .stopped = session.state else {
+            switch preparation.state {
+            case .done(let readerTalks): tell(L("prepare.done"), L(readerTalks ? "prepare.done.reader" : "prepare.done.phone"))
+            case .stuck(let why):
+                let alert = UIAlertController(title: L("prepare.stuck"), message: why, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: L("prepare.again"), style: .default) { [weak self] _ in self?.prepare(preparation.plan) })
+                alert.addAction(UIAlertAction(title: L("prepare.myself"), style: .cancel))
+                present(alert, animated: true)
+            default: session.announcer.status(L("cancelled"))
+            }
+            return
+        }
+    }
+
     // MARK: buttons
 
     @objc private func stopTapped() {
@@ -141,7 +183,7 @@ final class RunViewController: UIViewController {
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var rest = Set<UIPress>()
-        for press in presses {
+        for press in presses where session.preparation?.isWorking != true {
             guard let key = press.key, key.modifierFlags.isDisjoint(with: [.command, .control, .alternate]),
                   let phoneKey = KeyboardMap.key(usage: key.keyCode.rawValue, shift: key.modifierFlags.contains(.shift), phone: session.phone) else {
                 rest.insert(press)
@@ -169,4 +211,40 @@ final class RunViewController: UIViewController {
             return false
         }
     }
+}
+
+/// Covers the keys while the app prepares the phone.
+private final class PreparationPanel: UIView {
+    let text = UILabel()
+    var onCancel: (() -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        isHidden = true
+        backgroundColor = .black
+        text.font = .preferredFont(forTextStyle: .title3)
+        text.adjustsFontForContentSizeCategory = true
+        text.textColor = .white
+        text.numberOfLines = 0
+        text.accessibilityTraits = [.staticText, .updatesFrequently]
+        text.accessibilityIdentifier = "prepare.step"
+        let button = UIButton(type: .system)
+        button.setTitle(L("prepare.stop"), for: .normal)
+        button.setTitleColor(.white, for: .normal)
+        button.titleLabel?.font = .preferredFont(forTextStyle: .title3)
+        button.titleLabel?.adjustsFontForContentSizeCategory = true
+        button.addAction(UIAction { [weak self] _ in self?.onCancel?() }, for: .touchUpInside)
+        button.accessibilityIdentifier = "prepare.stop"
+        let stack = UIStackView(arrangedSubviews: [text, button])
+        (stack.axis, stack.spacing) = (.vertical, 24)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24), stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
+                                     stack.centerYAnchor.constraint(equalTo: centerYAnchor), button.heightAnchor.constraint(greaterThanOrEqualToConstant: 60)])
+        accessibilityElements = [text, button]
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func show(_ step: String) { text.text = step }
 }

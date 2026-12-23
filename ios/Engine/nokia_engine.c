@@ -480,6 +480,13 @@ void nokia_quit(void)
     pthread_mutex_unlock(&lock);
 }
 
+void nokia_restart(void)
+{
+    if (running()) {
+        api->restart();
+    }
+}
+
 void nokia_set_engine(const char *name)
 {
     snprintf(engine_wanted, sizeof(engine_wanted), "%s", name ? name : "auto");

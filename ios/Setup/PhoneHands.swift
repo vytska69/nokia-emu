@@ -76,6 +76,8 @@ public final class PhoneHands {
     /// 1 for a phone at its normal speed, 3 for one that needs three times as long.
     public var pace = 1.0
     public var isCancelled: () -> Bool = { false }
+    /// Seconds; must stand still while the phone does.
+    public var clock: () -> Double = { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
     private var lastFrame: Frame?, lastScreen: Screen?
 
     public init(link: PhoneLink, reader: ScreenReader) {
@@ -83,7 +85,7 @@ public final class PhoneHands {
         self.reader = reader
     }
 
-    func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+    func now() -> Double { clock() }
     func pause(_ s: Double) { Thread.sleep(forTimeInterval: s) }
 
     public func read() -> Screen {

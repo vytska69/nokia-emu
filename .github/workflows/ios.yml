@@ -1,14 +1,14 @@
 # The app: NokiaEmu.ipa, not signed (AltStore signs it with the user's own Apple ID), published in the rolling
-# release "ios-latest".
+# release "ios-latest" and in the AltStore source ios/altstore.json, after the tests.
 # There is no firmware in it, nor in this repository; the user imports his own in the app.
 name: iOS app
 on:
   push:
     branches: [main]
-    paths: ['ios/**', 'qemu/**', '.github/workflows/ios.yml', '!**/test/**', '!**/Tests/**', '!ios/scripts/build-host.sh', '!**.md']
+    paths: ['ios/**', 'qemu/**', '.github/workflows/ios.yml', '!ios/altstore.json', '!ios/Engine/test/**', '!ios/scripts/build-host.sh', '!**.md']
   workflow_dispatch:
 permissions:
-  contents: write            # the release
+  contents: read
 # one build at a time; of the pushes in the meantime only the newest is built afterwards
 concurrency:
   group: ios-app
@@ -16,102 +16,122 @@ concurrency:
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
+  XCODEGEN: https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip      # not from Homebrew, which compiles everything on Intel Macs
+  XCODEGEN_SUM: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
 jobs:
-  # A race of two kinds of Macs, as their waiting times differ: the first one publishes, the other then has nothing to do.
   ipa:
-    strategy:
-      fail-fast: false
-      matrix: { os: [macos-26, macos-15-intel] }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    runs-on: macos-15-intel        # hardly ever busy; for an iPhone it makes no difference
+    timeout-minutes: 100
     steps:
-      - id: race
-        run: |
-          there=$(gh release view ios-latest --json body --jq .body 2>/dev/null | sed -n 's/^Build \([0-9]*\)\..*/\1/p')
-          if [ "${there:-0}" -ge "$GITHUB_RUN_NUMBER" ]; then echo "build $there is published already"; echo "lost=1" >> "$GITHUB_OUTPUT"; fi
-      - if: steps.race.outputs.lost != '1'
-        uses: actions/checkout@v4
-      - if: steps.race.outputs.lost != '1'
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - if: steps.race.outputs.lost != '1'
-        name: XcodeGen
-        run: |            # not from Homebrew, which compiles everything on Intel Macs
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/xg.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
-          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xg.zip" | shasum -a 256 -c
+      - name: XcodeGen
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/xg.zip" "$XCODEGEN" && echo "$XCODEGEN_SUM  $RUNNER_TEMP/xg.zip" | shasum -a 256 -c
           unzip -q "$RUNNER_TEMP/xg.zip" -d "$RUNNER_TEMP" && echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       # the engine, with the caches of ios-engine.yml
-      - if: steps.race.outputs.lost != '1'
-        id: engine
+      - id: engine
         uses: actions/cache/restore@v4
         with: { path: out/Frameworks, key: "ios-frameworks-1-${{ hashFiles('ios/Engine/**', 'ios/scripts/**', 'qemu/**') }}" }
-      - if: steps.race.outputs.lost != '1' && steps.engine.outputs.cache-hit != 'true'
+      - if: steps.engine.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with: { path: out/deps, key: "ios-deps-1-${{ hashFiles('ios/scripts/build-ios.sh') }}" }
-      - if: steps.race.outputs.lost != '1' && steps.engine.outputs.cache-hit != 'true'
+      - if: steps.engine.outputs.cache-hit != 'true'
         name: Engine
         run: |
           pip install -q meson ninja pkgconf
           command -v pkg-config || ln -s "$(command -v pkgconf)" "$(dirname "$(command -v pkgconf)")/pkg-config"
           ios/scripts/build-ios.sh out
-      - if: steps.race.outputs.lost != '1' && steps.engine.outputs.cache-hit != 'true'      # kept at once, also when a later step fails
+      - if: steps.engine.outputs.cache-hit != 'true'      # kept at once, also when a later step fails
         uses: actions/cache/save@v4
         with: { path: out/Frameworks, key: "${{ steps.engine.outputs.cache-primary-key }}" }
-      - if: steps.race.outputs.lost != '1'
-        name: App
-        run: ios/build-ipa.sh out/Frameworks out/ipa ${{ github.run_number }}
-      - if: steps.race.outputs.lost != '1'
-        uses: actions/upload-artifact@v4
-        with: { name: "NokiaEmu-${{ matrix.os }}", path: out/ipa/NokiaEmu.ipa, if-no-files-found: error }
-      - if: steps.race.outputs.lost != '1'
-        name: Release
+      - name: App
         run: |
-          there=$(gh release view ios-latest --json body --jq .body 2>/dev/null | sed -n 's/^Build \([0-9]*\)\..*/\1/p')
-          if [ "${there:-0}" -ge "$GITHUB_RUN_NUMBER" ]; then echo "build $there is published already"; exit 0; fi
-          cat > notes.md <<X
-          NokiaEmu for iPhone, iOS 15 and later. Not signed: install it with AltStore.
-          It contains no Nokia software; you need your own firmware files.
-          Build $GITHUB_RUN_NUMBER.
-          Made from commit $GITHUB_SHA. The emulator is QEMU 9.2.4 (GPL-2.0) with the changes in \`qemu/\` and \`ios/Engine/\` of that commit;
-          \`ios/scripts/build-ios.sh\` builds it.
-          X
-          gh release view ios-latest >/dev/null 2>&1 || gh release create ios-latest --prerelease --title "NokiaEmu iOS" --notes-file notes.md
-          gh release upload ios-latest out/ipa/NokiaEmu.ipa --clobber
-          # the tag moves along; GitHub refuses it when main has another workflow file in the meantime
-          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/ios-latest" -f sha="$GITHUB_SHA" -F force=true --jq .object.sha || echo "::warning::the tag stays where it was"
-          gh release edit ios-latest --notes-file notes.md
+          set -o pipefail
+          ios/build-ipa.sh out/Frameworks out/ipa ${{ github.run_number }} "$GITHUB_SHA" 2>&1 | tee ci-log.txt
+          python3 ios/check-ipa.py out/ipa/NokiaEmu.ipa 2>&1 | tee -a ci-log.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: NokiaEmu, path: out/ipa/NokiaEmu.ipa, if-no-files-found: error }
+      - if: failure()
+        run: ios/scripts/ci-log.sh ipa ci-log.txt
 
-  # The same app with a stand-in for the emulator, in the simulator: does it start, and what does it look like?
-  # Only when it is asked for: there are few Macs, and the IPA should not wait for one.
-  demo:
-    if: github.event_name == 'workflow_dispatch'
+  # The parts without a screen: keys, files, texts, sound buffer, import.
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: swift:6.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -q >/dev/null && apt-get install -qy zlib1g-dev >/dev/null
+      - run: swift test --package-path ios/App
+      - run: swift test --package-path ios/Import
+
+  # The app with a stand-in for the emulator, in the simulator: every page, every key of both phones, the accessibility audit.
+  screens:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: XcodeGen
-        run: |            # not from Homebrew, which compiles everything on Intel Macs
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/xg.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
-          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xg.zip" | shasum -a 256 -c
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/xg.zip" "$XCODEGEN" && echo "$XCODEGEN_SUM  $RUNNER_TEMP/xg.zip" | shasum -a 256 -c
           unzip -q "$RUNNER_TEMP/xg.zip" -d "$RUNNER_TEMP" && echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
-      - name: Build
+      - name: Test
         run: |
           mkdir -p out && (cd ios && xcodegen generate --quiet)
-          xcodebuild -project ios/NokiaEmu.xcodeproj -scheme NokiaDemo -configuration Debug -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' -derivedDataPath out/xcode CODE_SIGNING_ALLOWED=NO build > out/xcode.log 2>&1 \
-            || { grep -E "error:|\*\* BUILD" out/xcode.log | sort -u | head -80; exit 1; }
-      - name: Start
-        run: |
           id=$(xcrun simctl list devices available -j | python3 -c "
           import json, sys
           phones = [d for r, l in json.load(sys.stdin)['devices'].items() if 'iOS' in r for d in l if d['name'].startswith('iPhone')]
           print(phones[-1]['udid'])")
-          xcrun simctl bootstatus "$id" -b
-          xcrun simctl install "$id" out/xcode/Build/Products/Debug-iphonesimulator/NokiaDemo.app
-          xcrun simctl launch "$id" lt.nokiaemu.demo -AppleLanguages '(lt)'
-          sleep 15
-          xcrun simctl io "$id" screenshot out/start.png
-          xcrun simctl spawn "$id" launchctl list | grep lt.nokiaemu.demo
-      - uses: actions/upload-artifact@v4
-        with: { name: pictures, path: out/start.png, if-no-files-found: error }
+          xcrun simctl bootstatus "$id" -b > /dev/null
+          xcodebuild test -project ios/NokiaEmu.xcodeproj -scheme NokiaDemo -destination "id=$id" -derivedDataPath out/xcode \
+            -resultBundlePath out/tests.xcresult CODE_SIGN_IDENTITY=- > out/xcode.log 2>&1 && ok=0 || ok=1
+          grep -E "error:|Test Case .*(passed|failed)|Executed|\*\* " out/xcode.log | sed "s|$PWD/||" | sort -u > ci-log.txt || true
+          cat ci-log.txt
+          [ $ok = 0 ] || tail -60 out/xcode.log
+          xcrun xcresulttool export attachments --path out/tests.xcresult --output-path out/pictures || true
+          exit $ok
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: screens, path: out/pictures }
+      - if: failure()
+        run: ios/scripts/ci-log.sh screens ci-log.txt
+
+  release:
+    needs: [ipa, core, screens]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write            # the release, its tag and ios/altstore.json
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: NokiaEmu }
+      - run: python3 ios/check-ipa.py NokiaEmu.ipa
+      - name: Release
+        run: |
+          cat > notes.md <<X
+          NokiaEmu for iPhone, iOS 15 and later. Not signed: install it with AltStore. How to use it (in Lithuanian): https://github.com/$GH_REPO/blob/main/docs/ios.md
+          It contains no Nokia software; you need your own firmware files.
+          Build $GITHUB_RUN_NUMBER.
+          Source code: commit $GITHUB_SHA of this repository. The emulator is QEMU 9.2.4 (GPL-2.0, https://download.qemu.org/qemu-9.2.4.tar.xz) with the changes in \`qemu/\` and \`ios/Engine/\` of that commit;
+          \`ios/scripts/build-ios.sh\` and \`ios/build-ipa.sh\` build it. The licences are in \`ios/Licenses\` and in the app.
+          X
+          gh release view ios-latest >/dev/null 2>&1 || gh release create ios-latest --prerelease --title "NokiaEmu iOS" --notes-file notes.md
+          gh release upload ios-latest NokiaEmu.ipa --clobber
+          # the tag moves along; GitHub refuses it when main has another workflow file in the meantime
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/ios-latest" -f sha="$GITHUB_SHA" -F force=true --jq .object.sha || echo "::warning::the tag stays where it was"
+          gh release edit ios-latest --notes-file notes.md
+      - name: AltStore source
+        run: |
+          python3 ios/altstore-source.py NokiaEmu.ipa "https://github.com/$GH_REPO/releases/download/ios-latest/NokiaEmu.ipa" > altstore.json
+          cat altstore.json
+          for n in 1 2 3; do           # again when somebody has pushed in the same second
+            old=$(gh api "repos/$GH_REPO/contents/ios/altstore.json?ref=main" --jq .sha 2>/dev/null) || old=
+            gh api -X PUT "repos/$GH_REPO/contents/ios/altstore.json" -f branch=main -f message="AltStore source: build $GITHUB_RUN_NUMBER" \
+              -f content="$(base64 -w0 altstore.json)" ${old:+-f sha="$old"} --jq .commit.sha && exit 0
+            sleep 5
+          done
+          exit 1

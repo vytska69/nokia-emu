@@ -12,7 +12,6 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1"
     CURRENT_PROJECT_VERSION: "1"
-    TARGETED_DEVICE_FAMILY: "1"
     SWIFT_OBJC_BRIDGING_HEADER: App/Bridging.h
     CODE_SIGN_STYLE: Automatic
 packages:
@@ -27,7 +26,15 @@ targetTemplates:
       - path: App/UI
       - path: App/Support
       - path: App/Resources
+      - path: App/Assets.xcassets
       - path: Setup
+      - path: Licenses
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
       - package: NokiaImport
         product: NokiaImport
@@ -50,6 +57,7 @@ targetTemplates:
 targets:
   NokiaEmu:
     templates: [App]
+    scheme: {}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: lt.nokiaemu.app
@@ -67,8 +75,28 @@ targets:
         link: false
   NokiaDemo:
     templates: [App]
+    scheme:
+      testTargets: [NokiaUITests]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: lt.nokiaemu.demo
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) NOKIA_FAKE_ENGINE"
         GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", NOKIA_FAKE_ENGINE=1]
+  # Without any firmware, in the simulator: every page, every key, Apple's accessibility audit
+  NokiaUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: App/Tests/UITests
+      - path: App/Core/Phone.swift
+      - path: App/Core/PhoneKey.swift
+      - path: App/Core/KeypadLayout.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: lt.nokiaemu.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ""
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TEST_TARGET_NAME: NokiaDemo
+    dependencies:
+      - target: NokiaDemo

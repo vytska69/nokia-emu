@@ -56,8 +56,12 @@ func describe(_ error: Error) -> String {
     }
 }
 
+private let fontSearch = NSLock()
+
 /// The phone's own fonts, from its flash memory. Searching takes a while, so they are kept in the phone's folder.
-private func makeScreenReader(flash: URL) -> ScreenReader? {
+func makeScreenReader(flash: URL) -> ScreenReader? {
+    fontSearch.lock()                           // the second one to ask finds the kept fonts, and the memory is needed once only
+    defer { fontSearch.unlock() }
     let folder = flash.deletingLastPathComponent().appendingPathComponent(PhoneStore.fontFolder, isDirectory: true)
     let kept = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
     var fonts = kept.compactMap { url in (try? Data(contentsOf: url)).flatMap { TrueTypeFont([UInt8]($0)) } }

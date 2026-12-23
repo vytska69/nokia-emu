@@ -3,7 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// Documents/Phones: visible in the Files app, so that the user can keep copies of his phones. Not in iCloud backups, as each is 300 MB.
-private let phonesFolder: URL = {
+let phonesFolder: URL = {
     var url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Phones", isDirectory: true)
     try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     var values = URLResourceValues()
@@ -23,6 +23,7 @@ final class PhoneListViewController: FormViewController {
         }), Section(nil, [
             .link(L("settings")) { [weak self] in self?.navigationController?.pushViewController(SettingsViewController(phone: nil), animated: true) },
             .link(L("help")) { [weak self] in self?.navigationController?.pushViewController(HelpViewController(), animated: true) },
+            .link(L("licences")) { [weak self] in self?.navigationController?.pushViewController(LicencesViewController(), animated: true) },
         ])]
     }
 }
@@ -101,6 +102,8 @@ final class PhoneViewController: FormViewController, UIDocumentPickerDelegate {
         let ready = store.isReady, started = isStarted
         var sections = [Section(nil, footer: ready ? nil : L("phone.needsFirmware"), [
             .action(L(started ? "phone.return" : "phone.start"), enabled: ready) { [weak self] in self?.start() },
+        ]), Section(nil, footer: L("prepare.footer"), [
+            .action(L("prepare"), enabled: ready) { [weak self] in self?.choosePreparation() },
         ])]
         #if !NOKIA_FAKE_ENGINE
         if !started { sections.append(jitSection) }
@@ -143,10 +146,31 @@ final class PhoneViewController: FormViewController, UIDocumentPickerDelegate {
         } catch { tell(L("start.failed"), describe(error)) }
     }
 
-    private func show(_ session: PhoneSession) {
+    @discardableResult
+    private func show(_ session: PhoneSession) -> RunViewController {
         let page = RunViewController(session)
         page.modalPresentationStyle = .fullScreen
         present(page, animated: true)
+        return page
+    }
+
+    private func choosePreparation() {
+        if let session = PhoneSession.current, session.phone == phone, session.preparation?.isWorking == true {
+            show(session)
+            return
+        }
+        let names = store.cardItems.filter { !$0.isFolder && ReaderPackages.isPackage($0.name) }.map(\.name)
+        navigationController?.pushViewController(PrepareViewController(packages: names) { [weak self] plan in
+            guard let self = self else { return }
+            self.navigationController?.popViewController(animated: false)
+            do {
+                if let session = PhoneSession.current, session.phone != self.phone {
+                    return self.tell(L("start.other"), L("start.other.text", session.phone.name))
+                }
+                let page = self.show(try PhoneSession.current ?? PhoneSession.start(self.phone, store: self.store))
+                page.prepare(plan)
+            } catch { self.tell(L("start.failed"), describe(error)) }
+        }, animated: true)
     }
 
     // MARK: files

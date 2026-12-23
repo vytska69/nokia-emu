@@ -290,6 +290,18 @@ final class NarratorTests: XCTestCase {
     }
 }
 
+final class PackageTests: XCTestCase {
+    func testGuess() {
+        let card = ["readme.txt", "MobileSpeak_S60_v5.82.sisx", "MobileSpeak_S60_v5.90.sisx", "MobileSpeak_S60_v5.9.sisx", "rosasoft_16k_3rd.SIS", "Snake.sis"]
+        XCTAssertEqual(ReaderPackages.reader(in: card), "MobileSpeak_S60_v5.90.sisx")
+        XCTAssertEqual(ReaderPackages.voice(in: card), "rosasoft_16k_3rd.SIS")
+        XCTAssertEqual(ReaderPackages.voiceName(of: "rosasoft_16k_3rd.SIS"), "Rosasoft")
+        XCTAssertNil(ReaderPackages.reader(in: ["Snake.sis", "Speak.txt"]))
+        XCTAssertNil(ReaderPackages.voice(in: []))
+        XCTAssertNil(ReaderPackages.voiceName(of: "Eloquence voice.sis"))
+    }
+}
+
 final class TextTests: XCTestCase {
     /// Both languages have every text that the source asks for, with the same places for arguments.
     func testStrings() throws {
