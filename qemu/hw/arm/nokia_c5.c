@@ -23,11 +23,13 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/boards.h"
 #include "hw/qdev-core.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/loader.h"
+#include "hw/sd/sdcard_legacy.h"
 #include "qemu/log.h"
 #include "qemu/bitops.h"
 #include "qemu/timer.h"
@@ -252,7 +254,15 @@ static bool c5_dsp_message(uint8_t *msg, size_t len)
  *   0x35  a stream, c position up to which the DSP has read: the ARM fills up and sends the next 0x34 (0x80b5c4aa)
  *   0x36  a stream, c position, 10 units after which to report     0x37  a, c position up to which the DSP has written
  * Positions are byte offsets in the buffer. The ARM sends one 0x34 / 0x36 for each 0x35 / 0x37 and one to start, always from
- * position 0. No message names the stream that stops (0x80b5bd32): the ARM just sends no more for it.
+ * position 0. No message names the stream that stops (0x80b5bd32): the ARM just sends no more for it. Playing, the ARM fills up to
+ * a lead beyond the last 0x35 and asks for the next report after half of it (0x80b5c3f8); it starts with 10 units and makes the
+ * lead longer when the data comes too slowly, up to the whole buffer.
+ *
+ * Some clients (the voice recorder playing a clip) let the lead grow to the whole buffer on purpose (mode 2, 0x80b5be6c). Then the
+ * ARM subscribes to the event 0x6a of resource 0x0b (0x809af2c4), sends 0x51 with a block 0x72 whose first word is 1
+ * (0x809b31c6), and after a 0x35 it does nothing until the event comes (0x80b5c4aa, 0x80b5c686). Leaving the mode undoes both.
+ * Nothing in the cellular software was found that sends the event, so the block 0x72 is assumed to switch it on in the DSP, and
+ * it is assumed to follow each 0x35. The ARM only looks at its number (0x809af592).
  */
 typedef struct C5Pcm {
     QEMUTimer *timer;
@@ -262,7 +272,7 @@ typedef struct C5Pcm {
     bool started;                       /* a 0x34 has come since the buffer was opened */
     uint32_t bytes, ch, hz, unit;       /* bytes per sample; bytes per unit */
     uint32_t pos, valid;                /* the DSP's position, and how much may still be read or written from there */
-    uint32_t told, lead, first;         /* position in the last report, how far the ARM fills beyond it, end of the first 0x34 */
+    uint32_t told;                      /* position in the last report */
     int64_t due;                        /* when the present unit ends, ns */
     uint32_t left;                      /* units until the next report, 0 = none is wanted */
 } C5Pcm;
@@ -271,6 +281,7 @@ static const struct { uint32_t at, size; } c5_pcm_buf[4] = {
     { 0x0, 38400 }, { 0xa000, 19200 }, { 0xf000, 6400 }, { 0x11000, 6400 },
 };
 static C5Pcm c5_pcm[4];
+static uint8_t c5_pcm_event;            /* Phonet object that waits for the event 0x6a, 0 = none */
 static QEMUSoundCard c5_card;
 static bool c5_card_ok;
 
@@ -335,6 +346,10 @@ static void c5_pcm_report(int n)
     if (c5_dsp_message(m, n & 1 ? 0x14 : 0x10)) {
         s->told = s->pos;
         s->left = 0;
+        if (!(n & 1) && c5_pcm_event) {
+            uint8_t e[0xc] = { 0x12, 0x6c, 0x7c, 0x0b, 0, 0, c5_pcm_event, 0, 0, 0x6a };
+            c5_dsp_message(e, sizeof(e));
+        }
     } else {
         s->left = 1;                    /* the mailbox is full: again after the next unit */
     }
@@ -403,6 +418,7 @@ static void c5_pcm_request(const uint8_t *req, size_t len)
     unsigned n = lduw_be_p(req + 0xa);
     uint32_t end = ldl_be_p(req + 0xc), size;
     C5Pcm *s;
+    uint32_t wanted = lduw_be_p(req + 0x10);
     bool play = req[9] == 0x34;
     if (n > 3 || play == (n & 1) || len < (play ? 0x16 : 0x12) || end > c5_pcm_buf[n].size ||
         (play && !c5_pcm_format(n, req + 0x12, req + 0x14)) || !c5_pcm[n].hz) {
@@ -416,16 +432,16 @@ static void c5_pcm_request(const uint8_t *req, size_t len)
     if (play) {
         /*
          * A link starts at 0 again without telling. It is a new start if the last 0x34 has not been answered yet, or if the end is
-         * not as far beyond the last 0x35 as before and the buffer is dry or the end is that of a first 0x34. If the last 0x35 was
-         * for position 0 the two look the same; a dry buffer then counts as a new start.
+         * not one lead (twice the wanted units, or one more) beyond the last 0x35 but is one beyond 0. If the last 0x35 was for
+         * position 0 the two look the same; it then counts as a new start when the buffer has been dry for as long as it is.
          */
-        uint32_t lead = (end + size - s->told) % size;
-        if (!s->started || s->left || (!s->valid && !s->told) ||
-            (lead != s->lead && (!s->valid || end == s->first))) {
+        uint32_t lead = (end + size - s->told) % size, units = size / s->unit;
+        int64_t dry = s->valid ? 0 : qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->due;
+        lead = lead ? lead / s->unit : units;
+        if (!s->started || s->left || (lead / 2 != wanted && (end ? end / s->unit : units) / 2 == wanted) ||
+            (!s->told && dry > muldiv64(size / (s->bytes * s->ch), NANOSECONDS_PER_SECOND, s->hz))) {
             s->pos = s->told = 0;
-            s->first = lead = end;
         }
-        s->lead = lead;
         s->valid = (end + size - s->pos) % size;
         s->valid = s->valid ? s->valid : size;
     } else {
@@ -436,19 +452,112 @@ static void c5_pcm_request(const uint8_t *req, size_t len)
         s->valid = size - (s->pos + size - end) % size;
     }
     s->started = true;
-    s->left = MAX(lduw_be_p(req + 0x10), 1);
+    /* counted from the last report, so that a late ARM does not delay the next one */
+    s->left = MAX((int)(wanted - (s->pos + size - s->told) % size / s->unit), 1);
     c5_pcm_run(n);
+}
+
+/*
+ * Tone generator of the DSP: key tones, warning tones, DTMF. The audio server of the cellular software (object 0x2d) starts and
+ * stops it with message 0 of resource 0xf3 (built in 0xc630895e), 22 bytes from the transaction number on:
+ *   a flags: bit 0 = a tone is on, 0 stops it   c amplitude (table 0xc6662726)   e, 10, 12, 14 up to 4 frequencies in quarters of
+ *   a Hz, at most 16000 (0xc630892c; notes 0xc666315a, DTMF pairs 0xc6662a68)   16 four words, always 0, ff0a, ff00 or 3f50, a
+ * Bit 1 of the flags, the bits e0 and the last four words are not known. That amplitude 0x10000 is full scale is assumed. The tone
+ * stops at its next zero crossing so that it does not click.
+ */
+#define C5_TONE_HZ      48000
+static struct {
+    QEMUTimer *timer;
+    SWVoiceOut *out;
+    double phase[4], step[4], amplitude;        /* in periods; of an S16 sample */
+    int64_t start;
+    uint64_t done;                              /* samples given to QEMU since start */
+    bool on;
+} c5_tone;
+
+static void c5_tone_play(void)
+{
+    uint64_t due = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - c5_tone.start, C5_TONE_HZ, NANOSECONDS_PER_SECOND);
+    int16_t pcm[480];
+    int n = 0;
+    while (c5_tone.done < due) {
+        double v = 0;
+        for (int i = 0; i < 4; i++) {
+            v += sin(2 * M_PI * c5_tone.phase[i]);
+            c5_tone.phase[i] += c5_tone.step[i];
+            c5_tone.phase[i] -= floor(c5_tone.phase[i]);
+        }
+        pcm[n++] = MIN(MAX(v * c5_tone.amplitude, INT16_MIN), INT16_MAX);
+        c5_tone.done++;
+        if (n == ARRAY_SIZE(pcm) || c5_tone.done == due) {
+            AUD_write(c5_tone.out, pcm, n * 2);
+            n = 0;
+        }
+    }
+}
+
+static void c5_tone_stop(void)
+{
+    int16_t pcm[C5_TONE_HZ / 100];
+    int n = 0;
+    double last = 0;
+    if (!c5_tone.on) {
+        return;
+    }
+    c5_tone_play();
+    while (n < ARRAY_SIZE(pcm)) {               /* at most 10 ms more */
+        double v = 0;
+        for (int i = 0; i < 4; i++) {
+            v += sin(2 * M_PI * (c5_tone.phase[i] + n * c5_tone.step[i]));
+        }
+        if (v * last <= 0 && n) {
+            break;
+        }
+        last = v;
+        pcm[n++] = MIN(MAX(v * c5_tone.amplitude, INT16_MIN), INT16_MAX);
+    }
+    AUD_write(c5_tone.out, pcm, n * 2);
+    AUD_set_active_out(c5_tone.out, 0);
+    timer_del(c5_tone.timer);
+    c5_tone.on = false;
+}
+
+static void c5_tone_timer(void *opaque)
+{
+    c5_tone_play();
+    timer_mod(c5_tone.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_MS);
+}
+
+static void c5_tone_request(const uint8_t *req)
+{
+    c5_tone_stop();
+    if (!(lduw_be_p(req + 0xa) & 1) || !c5_tone.out) {
+        return;
+    }
+    c5_tone.amplitude = lduw_be_p(req + 0xc) / 2.0;
+    for (int i = 0; i < 4; i++) {
+        c5_tone.phase[i] = 0;
+        c5_tone.step[i] = lduw_be_p(req + 0xe + 2 * i) / 4.0 / C5_TONE_HZ;
+    }
+    c5_tone.start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    c5_tone.done = 0;
+    c5_tone.on = true;
+    AUD_set_active_out(c5_tone.out, 1);
+    timer_mod(c5_tone.timer, c5_tone.start + 5 * SCALE_MS);
 }
 
 static void c5_pcm_init(MachineState *machine)
 {
+    struct audsettings tone = { .freq = C5_TONE_HZ, .nchannels = 1, .fmt = AUDIO_FORMAT_S16, .endianness = HOST_BIG_ENDIAN };
     if (machine->audiodev) {
         c5_card.state = audio_state_by_name(machine->audiodev, &error_abort);
         c5_card_ok = AUD_register_card("nokia-c5", &c5_card, &error_abort);
+        c5_tone.out = AUD_open_out(&c5_card, NULL, "tones", NULL, c5_pcm_voice, &tone);
     }
     for (int n = 0; n < 4; n++) {
         c5_pcm[n].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_pcm_unit, (void *)(intptr_t)n);
     }
+    c5_tone.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, c5_tone_timer, NULL);
 }
 
 /*
@@ -504,6 +613,9 @@ static void c5_dsp_audio(const uint8_t *req, size_t len)
         n = 0xc;
         break;
     case 0x51:
+        if (len >= 0x16 && lduw_be_p(req + 0xe) == 1 && lduw_be_p(req + 0x10) == 0x72) {
+            c5_pcm_event = lduw_be_p(req + 0x14) ? req[7] : 0;
+        }
         n = 0xc;
         break;
     default:
@@ -555,6 +667,9 @@ static void c5_dsp_step(void *opaque)
         if (!sent) {                                      /* the way back is full: go on when the ARM has made room */
             c5_swi_set(c5_swi | 1 << 0);
             return;
+        }
+        if ((cell[0xb] & 0xa) == 2 && cell[2] == 0 && cell[3] == 0xf3 && msg[7] == 0x2d && msg[9] == 0 && lduw_be_p(cell + 4) == 0x18) {
+            c5_tone_request(msg);
         }
         if (!(cell[0xb] & 8) && cell[2] == 0x6c && cell[3] == 0xf3) {
             if (!(cell[0xb] & 2)) {
@@ -703,9 +818,6 @@ static uint32_t c5_status(hwaddr addr, uint32_t value)
     }
     if (addr == 0x2002045c || addr == 0x2002065c || addr == 0x20020a5c) {
         return 1;                      /* SPI 1..3: ready after the reset made by writing 0 here (spi1.dll 0x80157800) */
-    }
-    if (addr == 0x20032868) {
-        return 1;                      /* OMAP2 MMC controller (memory card), SYSS: reset done (epbusmv.dll 0x8013a490) */
     }
     if (addr == 0x20042c40) {
         return 0;                      /* cpumonitor.dll's measurement, started with 1 here: finished (0x80112efc) */
@@ -966,19 +1078,17 @@ static bool c5_i2c_access(hwaddr addr, bool write, uint32_t *value, uint32_t sla
  * used. Register 8 is the ADC (hw_ad.c 0xc63ea81c): bit 10 on, channel 15:11, result 9:0. The other registers only keep what
  * is written.
  *
- * Channel 8 is the battery voltage. The software's default calibration (em_hal_adc_cal.c 0xc6335330, table 0xc6663c38) makes
- * it (raw * 1.3169 + 8) * 1.5531 + 2686 mV, and em_boot.c (0xc63281e4) powers the phone off under 2850 mV. 588 is 3.9 V.
- * The other channels read 0 and are logged.
+ * The channels of the battery are in c5_battery_adc below; the others read 0 and are logged.
  */
 #define C5_CBUS_BASE    0x20030700
-#define C5_ADC_VBAT     8
 /*
  * Device 2 register 2 holds input levels and is read-only (table 0xc6674ec4). Bit 13 is the SIM detect input (0xc638bbd4). It
  * follows the battery's BSI contact, not the card (RM-645 service manual, page 160), so with a battery it is assumed to be 1. The
  * SIM controller (0x20038300) never gets an answer to reset: the software tries 1.8 V and 3 V, 2 s each, and finds the slot empty.
+ * Bit 11 is 1 with a battery in the phone (0xc63349a4); with 0 the software does not measure the battery's type.
  */
+#define C5_BATTERY_IN   0x0800
 static uint16_t c5_cbus[8][32] = { [1][0] = 0x0c35, [2][2] = 0x2000 };
-static const uint16_t c5_adc[32] = { [C5_ADC_VBAT] = 588 };
 
 /*
  * Interrupts of the power ASIC (hw_gazoo.c 0xc63eacba, set up at 0xc63ead54): register 1 of devices 1 and 2 holds the pending
@@ -1004,6 +1114,159 @@ static void c5_power_key(bool down)
     }
 }
 
+/*
+ * Battery and charger: -M nokia-c5,battery=0..100,charging=on|off (100, off), also while the phone runs: qom-set /machine battery 20.
+ *
+ * The energy management measures (channel numbers through 0xc63344a6 and table 0xc6674d98) VBAT on ADC channel 8, the charger's
+ * voltage on 3, the battery's BSI resistor on 1 and its temperature on 2. All go through one line first, x = raw * slope / 10000 +
+ * offset in mV of a 2500 mV range, then (0xc6334fea, table 0xc6663c38):
+ *   VBAT, VCHAR  x * slope / 10000 + offset mV
+ *   BSI          x = 2500 * R / (pull-up + R); em_boot (0xc632b910) takes 452..1399 as a normal battery (type 4) of
+ *                (4338 * R - 1800000) / (R + 1000) mAh
+ *   temperature  an NTC; raw 314 gives 298 K when the software's own code is run. 263..333 K is accepted (0xc6327e14)
+ * em_batmon5.c (0xc633797a, table 0xc66640c8) gets the charge from the voltage: 18 pairs of used mAh and mV, then the full and
+ * the empty voltage and the capacity (C5-00: 4179, 3650, 1050, a BL-5CT; E52: 4174, 3650, 1500, a BP-4L). It refuses any
+ * battery that is not type 4, counts it as empty, and the phone warns. 1..7 bars go to Symbian (0xc6336414, 0xc632cc06).
+ * The tables are found in the phone's own SOS-ISASW, so battery= is the part of the charge between the full and empty voltage.
+ *
+ * Charger: bit 1 of the status register 0x16 (0xc6330f36), with its interrupt source, bit 1 of register 1 (source 9, 0xc63358da).
+ * Its 5.0 V is assumed. Charging does not raise battery= by itself.
+ */
+#define C5_ASIC_CHARGER 2                      /* the same bit in the three registers */
+#define C5_ADC_BTEMP_25C 314
+/*
+ * Detect contact of the 3.5 mm connector (logical channel 6 of 0xc63304ba; channels 0xc63344a6, table 0xc6674d98). The accessory
+ * server takes more than 1000 mV as "nothing connected" (0xc6302f7c); with less it starts to identify an accessory and Symbian
+ * asks "Select enhancement". The contact is open here, assumed to be pulled up to the full range.
+ */
+#define C5_ADC_AV_DETECT 4
+#define C5_CHARGER_MV   5000
+static uint8_t c5_battery = 100;
+static bool c5_charging;
+static struct {
+    uint32_t slope, offset, bat_slope, bat_offset, cha_slope, cha_offset, pullup;   /* slopes in 1/10000 */
+    const uint8_t *curve;                      /* the pairs; full, empty, capacity after them */
+} c5_bat;
+#define C5_BAT_PAIRS    18
+
+static uint16_t c5_adc_raw(double x)
+{
+    return MAX(0, MIN(1023, lrint((x - c5_bat.offset) * 10000 / c5_bat.slope)));
+}
+
+/* The voltage at which the software's table gives this part of the charge. */
+static double c5_battery_mv(void)
+{
+    double used[C5_BAT_PAIRS], mv[C5_BAT_PAIRS], empty = lduw_le_p(c5_bat.curve + 4 * C5_BAT_PAIRS + 2);
+    int i;
+    for (i = 0; i < C5_BAT_PAIRS; i++) {
+        used[i] = lduw_le_p(c5_bat.curve + 4 * i);
+        mv[i] = lduw_le_p(c5_bat.curve + 4 * i + 2);
+    }
+    for (i = 1; i < C5_BAT_PAIRS - 1 && mv[i] > empty; i++) {
+    }
+    double at = used[i - 1] + (used[i] - used[i - 1]) * (mv[i - 1] - empty) / (mv[i - 1] - mv[i]);
+    at *= (100 - c5_battery) / 100.0;
+    for (i = 1; i < C5_BAT_PAIRS - 1 && used[i] < at; i++) {
+    }
+    return mv[i - 1] - (mv[i - 1] - mv[i]) * (at - used[i - 1]) / (used[i] - used[i - 1]);
+}
+
+static uint16_t c5_battery_adc(uint32_t channel)
+{
+    if (!c5_bat.curve) {
+        return channel == 8 ? 588 : 0;         /* tables not found: 3.9 V on the C5-00 */
+    }
+    switch (channel) {
+    case 1: {
+        double capacity = lduw_le_p(c5_bat.curve + 4 * C5_BAT_PAIRS + 4);
+        double bsi = (1000 * capacity + 1800000) / (4338 - capacity);
+        return c5_adc_raw(2500 * bsi / (c5_bat.pullup + bsi));
+    }
+    case 2:
+        return C5_ADC_BTEMP_25C;
+    case 3:
+        return c5_charging ? c5_adc_raw((C5_CHARGER_MV - (double)c5_bat.cha_offset) * 10000 / c5_bat.cha_slope) : 0;
+    case C5_ADC_AV_DETECT:
+        return 1023;
+    case 8:
+        return c5_adc_raw((c5_battery_mv() - c5_bat.bat_offset) * 10000 / c5_bat.bat_slope);
+    }
+    return 0;
+}
+
+/* Finds the calibration (0xc6663c40) and the battery's curve (0xc66640c8) in SOS-ISASW, which stays in memory. */
+static void c5_battery_tables(const uint8_t *image, size_t length)
+{
+    static const uint8_t start[12] = { 0xfe, 5, 0, 0, 0x8c, 0x33 };
+    const uint8_t *cal = memmem(image, length, start, sizeof(start)), *curve = NULL;
+    for (size_t at = 0; at + 4 * C5_BAT_PAIRS + 6 <= length; at += 2) {
+        const uint8_t *p = image + at, *end = p + 4 * C5_BAT_PAIRS;
+        int i = 1;
+        if (lduw_le_p(p) || lduw_le_p(p + 2) < 4000 || lduw_le_p(p + 2) > 4300 || lduw_le_p(p + 2) != lduw_le_p(end)) {
+            continue;
+        }
+        while (i < C5_BAT_PAIRS && lduw_le_p(p + 4 * i) > lduw_le_p(p + 4 * i - 4) &&
+               lduw_le_p(p + 4 * i + 2) < lduw_le_p(p + 4 * i - 2)) {
+            i++;
+        }
+        if (i == C5_BAT_PAIRS && lduw_le_p(end + 2) > lduw_le_p(end - 2) && lduw_le_p(end + 4) < 4338) {
+            curve = p;
+            break;
+        }
+    }
+    if (!curve || !cal || image + length - cal < 0xd0 || lduw_le_p(cal + 0x18) != 0x0101 || lduw_le_p(cal + 0x24) != 0x0102 ||
+        lduw_le_p(cal + 0xb4) != 0x0204) {
+        warn_report("nokia-c5: no battery tables in this SOS-ISASW; battery= and charging= have no effect");
+        return;
+    }
+    c5_bat.slope = ldl_le_p(cal + 0x10);
+    c5_bat.offset = ldl_le_p(cal + 0x14);
+    c5_bat.bat_slope = ldl_le_p(cal + 0x1c);
+    c5_bat.bat_offset = ldl_le_p(cal + 0x20);
+    c5_bat.cha_slope = ldl_le_p(cal + 0x28);
+    c5_bat.cha_offset = ldl_le_p(cal + 0x2c);
+    c5_bat.pullup = ldl_le_p(cal + 0xb8);
+    c5_bat.curve = g_memdup2(curve, 4 * C5_BAT_PAIRS + 6);
+    c5_cbus[2][2] |= C5_BATTERY_IN;
+}
+
+static void c5_get_battery(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    visit_type_uint8(v, name, &c5_battery, errp);
+}
+
+static void c5_set_battery(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    uint8_t value;
+    if (!visit_type_uint8(v, name, &value, errp)) {
+        return;
+    }
+    if (value > 100) {
+        error_setg(errp, "battery is 0 to 100 percent");
+        return;
+    }
+    c5_battery = value;
+}
+
+static bool c5_get_charging(Object *obj, Error **errp)
+{
+    return c5_charging;
+}
+
+static void c5_set_charging(Object *obj, bool value, Error **errp)
+{
+    if (value == c5_charging) {
+        return;
+    }
+    c5_charging = value;
+    c5_cbus[1][C5_ASIC_STATUS] ^= C5_ASIC_CHARGER;
+    if (phase_check(PHASE_MACHINE_READY)) {
+        c5_cbus[1][C5_ASIC_ISR] |= C5_ASIC_CHARGER;
+        c5_gpio_update();
+    }
+}
+
 static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
 {
     uint16_t *reg = &c5_cbus[(command >> 6) & 7][command & 0x1f];
@@ -1022,11 +1285,12 @@ static uint32_t c5_cbus_command(uint32_t command, bool write, uint32_t data)
     if (((command >> 6) & 7) == 1 && (command & 0x1f) == 8) {
         static uint32_t logged;
         uint32_t channel = *reg >> 11;
-        if (!write && (*reg & 0x400) && !c5_adc[channel] && !(logged & (1u << channel))) {
+        uint16_t raw = c5_battery_adc(channel);
+        if (!write && (*reg & 0x400) && !raw && channel != 3 && !(logged & (1u << channel))) {
             logged |= 1u << channel;
             qemu_log_mask(LOG_UNIMP, "adc: channel %u is not modelled\n", channel);
         }
-        return (*reg & ~0x3ff) | (*reg & 0x400 ? c5_adc[channel] : 0);
+        return (*reg & ~0x3ff) | (*reg & 0x400 ? raw : 0);
     }
     return *reg;
 }
@@ -1072,6 +1336,9 @@ static void c5_gpio_input(uint32_t bank, uint32_t bit, int irq, bool level)
     c5_set_irq(irq, pending && c5_gpio[bank].on && (c5_gpio[bank].enabled & bit));
 }
 
+#define C5_MMC_DETECT   25              /* card detect line, see the memory card */
+static bool c5_card_in;
+
 static void c5_gpio_update(void)
 {
     uint32_t low = 0;
@@ -1083,6 +1350,7 @@ static void c5_gpio_update(void)
         uint32_t line = c5_keypad.in[i] < 0x58 ? c5_keypad.in[i] : c5_keypad.in[i] - 0x12;
         c5_gpio_input(line / 32, 1u << line % 32, (line < 0x58 ? 0x13c : 0xca) + line, !(c5_keys_down[i] & low));
     }
+    c5_gpio_input(C5_MMC_DETECT / 32, 1u << C5_MMC_DETECT % 32, 0x13c + C5_MMC_DETECT, c5_card_in);
     c5_gpio_input(4, 1u << 24, 0x113, (c5_cbus[1][C5_ASIC_ISR] & ~c5_cbus[1][C5_ASIC_IMR(1)]) ||
                                       (c5_cbus[2][C5_ASIC_ISR] & ~c5_cbus[2][C5_ASIC_IMR(2)]));
 }
@@ -1570,6 +1838,192 @@ static bool c5_gdma_read(hwaddr addr, uint32_t *value)
     return false;
 }
 
+/*
+ * Memory card: TI's OMAP2 MMC/SD controller at 0x20032800, interrupt 0xad (epbusmv.dll, table 0x8013e770), 16-bit registers
+ * (as in Linux drivers/mmc/host/omap.c):
+ *   +0x00 command (bits 5:0 number, 7 clocks only, 10:8 response type, 11 busy, 13:12 type, 15 read), +0x04 and +0x08 argument,
+ *   +0x0c configuration, +0x10 status (write 1 to clear), +0x14 interrupt enable, +0x24 block length - 1, +0x28 blocks - 1,
+ *   +0x2c DMA enable, +0x40..+0x5c response, +0x64 bit 1 reset, +0x68 bit 0 reset done.
+ * The card is a QEMU SD card on -drive if=none,id=card. The card detect line is GPIO 25, interrupt 0x155, high with a card in the
+ * slot: the driver takes the level as its answer (0x8013b3a8; line number at 0x8013dd40). The E52's driver has the same values.
+ *
+ * The data go through a channel of the DMA controller, 6 channels, interrupts 0..5 (dma.dll 0x800af7fc, 0x800b1ad4):
+ *   0x20040808 + 4 n   request number: 0x0f from the card, 0x10 to the card (table 0x800b1754, entry 0x11)
+ *   channel n at 0x20040c00 + 0x400 n: +0x08 start (2 paced by a device, 1 memory to memory, 0 stop), +0x10 bits left over in the
+ *   channel, +0x14 source, +0x18 its step, +0x1c its width in bits, +0x20 destination, +0x24, +0x28 the same, +0x2c transfers - 1,
+ *   counted in the smaller of the two widths; it counts down (read back at 0x800b02f4).
+ * Only channels with the card's requests run here, and a transfer takes no time. The 4 channels of the other kind (0x20042400,
+ * 0x800af450) are not modelled; the driver has not used them.
+ */
+#define C5_MMC_BASE     0x20032800
+#define C5_MMC_IRQ      0xad
+#define C5_SDMA_BASE    0x20040c00
+#define C5_SDMA_REQUEST 0x20040808
+#define C5_NSDMA        6
+#define MMC_EOC         0x0001              /* end of command */
+#define MMC_BRS         0x0008              /* data done */
+#define MMC_EOFB        0x0010              /* card no longer busy */
+#define MMC_CTO         0x0080              /* no answer */
+#define MMC_CERR        0x4000              /* error bit in the card's answer */
+static struct {
+    SDState *card;
+    uint16_t regs[0x80 / 4];
+    uint32_t left;                          /* bytes of the data phase */
+    bool read;
+} c5_mmc;
+static struct {
+    uint32_t request, start, left, at, unit;
+    bool fixed;
+} c5_sdma[C5_NSDMA];
+
+static void c5_mmc_update(void)
+{
+    c5_set_irq(C5_MMC_IRQ, (c5_mmc.regs[0x10 / 4] & c5_mmc.regs[0x14 / 4]) != 0);
+}
+
+/* Moves data while both the card's data phase and a DMA channel for it are open. */
+static void c5_mmc_pump(void)
+{
+    uint8_t data[512];
+    for (int n = 0; n < ARRAY_SIZE(c5_sdma); n++) {
+        if (c5_sdma[n].start != 2 || c5_sdma[n].request != (c5_mmc.read ? 0x0f : 0x10)) {
+            continue;
+        }
+        while (c5_mmc.left && c5_sdma[n].left) {
+            uint32_t len = MIN(MIN(c5_mmc.left, c5_sdma[n].left), sizeof(data));
+            if (c5_mmc.read) {
+                for (uint32_t i = 0; i < len; i++) {
+                    data[i] = sd_read_byte(c5_mmc.card);
+                }
+                cpu_physical_memory_write(c5_sdma[n].at, data, len);
+            } else {
+                cpu_physical_memory_read(c5_sdma[n].at, data, len);
+                for (uint32_t i = 0; i < len; i++) {
+                    sd_write_byte(c5_mmc.card, data[i]);
+                }
+            }
+            c5_sdma[n].at += c5_sdma[n].fixed ? 0 : len;
+            c5_sdma[n].left -= len;
+            c5_mmc.left -= len;
+            if (!c5_sdma[n].left) {
+                c5_set_irq(n, true);
+            }
+            if (!c5_mmc.left) {
+                c5_mmc.regs[0x10 / 4] |= MMC_BRS;
+            }
+        }
+    }
+    c5_mmc_update();
+}
+
+static void c5_mmc_command(uint16_t command)
+{
+    uint16_t *r = c5_mmc.regs;
+    SDRequest request = { .cmd = command & 0x3f, .arg = r[0x04 / 4] | (uint32_t)r[0x08 / 4] << 16 };
+    uint8_t answer[16] = { 0 };
+    int type = (command >> 8) & 7, expected = type == 0 ? 0 : type == 2 ? 16 : 4;
+
+    memset(&r[0x40 / 4], 0, 8 * sizeof(r[0]));
+    c5_mmc.left = 0;
+    if (command & 0x80) {
+        r[0x10 / 4] |= MMC_EOC;                                       /* only the 80 clocks before the first command */
+        return;
+    }
+    int length = c5_mmc.card ? sd_do_command(c5_mmc.card, &request, answer) : 0;
+    qemu_log_mask(LOG_UNIMP, "mmc: command %d (%04x) %08x: %d bytes %08x\n", request.cmd, command, request.arg, length, ldl_be_p(answer));
+    if (length < expected) {
+        r[0x10 / 4] |= MMC_CTO;
+        return;
+    }
+    for (int i = 0; i < 8 && expected; i++) {
+        r[0x40 / 4 + 7 - i] = lduw_be_p(answer + 2 * i);
+    }
+    if (type == 1 && (ldl_be_p(answer) & 0xfdf98008)) {               /* the error bits of the card status */
+        r[0x10 / 4] |= MMC_CERR;
+    }
+    r[0x10 / 4] |= MMC_EOC | (command & 0x0800 ? MMC_EOFB : 0);
+    if (((command >> 12) & 3) == 3) {
+        c5_mmc.read = command & 0x8000;
+        c5_mmc.left = ((r[0x24 / 4] & 0x7ff) + 1) * ((r[0x28 / 4] & 0x7ff) + 1);
+        c5_mmc_pump();
+    }
+}
+
+static bool c5_mmc_access(hwaddr addr, bool write, uint32_t *value)
+{
+    if (addr < C5_MMC_BASE || addr >= C5_MMC_BASE + 0x80) {
+        return false;
+    }
+    uint32_t reg = addr - C5_MMC_BASE;
+    if (!write) {
+        *value = reg == 0x68 ? 1 : reg == 0x3c ? 0x20 : c5_mmc.regs[reg / 4];       /* revision: assumed */
+        return true;
+    }
+    if (reg == 0x10) {
+        c5_mmc.regs[reg / 4] &= ~*value;
+    } else if (reg == 0x64 && (*value & 2)) {
+        memset(c5_mmc.regs, 0, sizeof(c5_mmc.regs));
+        c5_mmc.left = 0;
+    } else {
+        c5_mmc.regs[reg / 4] = *value;
+        if (reg == 0) {
+            c5_mmc_command(*value);
+        }
+    }
+    c5_mmc_update();
+    return true;
+}
+
+/* Returns true when a read is answered here; writes also stay in the window. */
+static bool c5_sdma_access(hwaddr addr, bool write, uint32_t *value, const uint32_t *window)
+{
+    if (write && addr >= C5_SDMA_REQUEST && addr < C5_SDMA_REQUEST + 4 * C5_NSDMA) {
+        c5_sdma[(addr - C5_SDMA_REQUEST) >> 2].request = *value;
+    }
+    if (addr < C5_SDMA_BASE || addr >= C5_SDMA_BASE + 0x400 * C5_NSDMA) {
+        return false;
+    }
+    int n = (addr - C5_SDMA_BASE) >> 10;
+    const uint32_t *r = window + (C5_SDMA_BASE + 0x400 * n - 0x20000000) / 4;
+    if (!write) {
+        if ((addr & 0x3ff) == 0x2c && c5_sdma[n].start == 2) {
+            *value = c5_sdma[n].left / c5_sdma[n].unit - 1;
+            return true;
+        }
+        return false;
+    }
+    if ((addr & 0x3ff) == 0x08) {
+        bool read = c5_sdma[n].request == 0x0f;
+        c5_set_irq(n, false);
+        c5_sdma[n].start = 0;
+        if (*value == 2 && (read || c5_sdma[n].request == 0x10)) {
+            c5_sdma[n].start = 2;
+            c5_sdma[n].unit = MAX(MIN(r[0x1c / 4], r[0x28 / 4]) / 8, 1);
+            c5_sdma[n].left = (r[0x2c / 4] + 1) * c5_sdma[n].unit;
+            c5_sdma[n].at = r[(read ? 0x20 : 0x14) / 4];
+            c5_sdma[n].fixed = !r[(read ? 0x24 : 0x18) / 4];
+            c5_mmc_pump();
+        } else if (*value) {
+            qemu_log_mask(LOG_UNIMP, "dma: channel %d request 0x%x: not modelled\n", n, c5_sdma[n].request);
+        }
+    }
+    return false;
+}
+
+static void c5_mmc_init(void)
+{
+    BlockBackend *blk = blk_by_name("card");
+    if (blk) {
+        c5_mmc.card = sd_init(blk, false);
+        if (!c5_mmc.card) {
+            exit(1);
+        }
+        device_cold_reset(DEVICE(c5_mmc.card));
+        c5_card_in = true;
+        c5_gpio_update();
+    }
+}
+
 /* What the panel shows: the graphics layer of the last frame sent (the video layers are not drawn yet). */
 static void c5_dss_draw(void)
 {
@@ -1942,7 +2396,8 @@ static uint64_t c5_window_read(void *opaque, hwaddr offset, unsigned size)
         return got;
     }
     uint32_t dss;
-    if (c5_dss_access(addr & ~3, false, &dss) || c5_gdma_read(addr & ~3, &dss)) {
+    if (c5_dss_access(addr & ~3, false, &dss) || c5_gdma_read(addr & ~3, &dss) || c5_mmc_access(addr & ~3, false, &dss) ||
+        c5_sdma_access(addr & ~3, false, &dss, w->regs)) {
         return extract32(dss, (offset & 3) * 8, size * 8);
     }
     uint32_t word = c5_status(addr & ~3, w->regs[offset >> 2]);
@@ -1981,9 +2436,10 @@ static void c5_window_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         c5_vrfb[(addr - 0x08000180) >> 4][(addr >> 2) & 3] = value;
     }
     uint32_t dss = value;
-    if (c5_dss_access(addr & ~3, true, &dss) || c5_gdma_write(addr & ~3, value)) {
+    if (c5_dss_access(addr & ~3, true, &dss) || c5_gdma_write(addr & ~3, value) || c5_mmc_access(addr & ~3, true, &dss)) {
         return;
     }
+    c5_sdma_access(addr & ~3, true, &dss, w->regs);
     if (addr == C5_INTC_BASE + C5_SECURE) {
         c5_secure_call(value);
         return;
@@ -2498,6 +2954,7 @@ static void nokia_c5_init(MachineState *machine)
     memory_region_add_subregion(sysmem, C5_SRAM_BASE, &c5.sram);
 
     c5_nand_init(sysmem);
+    c5_mmc_init();
 
     for (size_t i = 0; i < ARRAY_SIZE(c5_windows); i++) {
         c5_window_init(c5_windows[i].name, c5_windows[i].base, c5_windows[i].size);
@@ -2709,6 +3166,9 @@ static void nokia_c5_init(MachineState *machine)
             }
             memcpy(toc + e, pack + e, 0x20);
             c5_put32(toc + e, load - C5_TOC);
+            if (!memcmp(pack + e + 0x14, "SOS-ISASW", 9)) {
+                c5_battery_tables((uint8_t *)pack + offset, length);
+            }
             if (c5_security_test_pass && !memcmp(pack + e + 0x14, "SOS-ISASW", 9)) {
                 c5_ignore_security_verdict((uint8_t *)pack + offset, length);
             }
@@ -2731,6 +3191,10 @@ static void nokia_c5_machine_init(MachineClass *mc)
     mc->default_ram_id = "c5.sdram";
     mc->ignore_memory_transaction_failures = false;
     machine_add_audiodev_property(mc);
+    object_class_property_add(OBJECT_CLASS(mc), "battery", "uint8", c5_get_battery, c5_set_battery, NULL, NULL);
+    object_class_property_set_description(OBJECT_CLASS(mc), "battery", "charge of the battery in percent (100); can be set at run time");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "charging", c5_get_charging, c5_set_charging);
+    object_class_property_set_description(OBJECT_CLASS(mc), "charging", "on: a charger is connected (off); can be set at run time");
     object_class_property_add_str(OBJECT_CLASS(mc), "startup-check", c5_get_startup_check, c5_set_startup_check);
     object_class_property_set_description(OBJECT_CLASS(mc), "startup-check",
         "pass: go on when a start-up plug-in (the device lock check) fails; real (default): stop as the phone does");

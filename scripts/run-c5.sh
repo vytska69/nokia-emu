@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run the Nokia C5-00 firmware in QEMU.
 #   scripts/run-c5.sh FIRMWARE_DIR [extra qemu args]
+#   CARD=card.img   memory card (made with tools/make-card.py)      AUDIO=sdl   sound through this QEMU audio driver
 # FIRMWARE_DIR holds the user's own rm645_*_prd.core.fpsx (firmware/c5-00/ is ignored by Git). The core ROM is unpacked once
 # into build/c5/ (fpsx-extract.py, then the bytes from the EPOCARM4ROM loader header + 0x100), then QEMU starts with every
 # unimplemented RAPU register access logged.
@@ -52,5 +53,7 @@ fi
 # The flash contents. The phone writes to it: delete flash.img and secure.key to start again as a new phone.
 [ -f "$OUT/flash.img" ] || python3 -I "$HERE/tools/make-flash.py" "$FW" "$OUT/flash.img"
 # secure.key is the random key of this virtual phone; what the phone stores with it is in flash.img, so delete the two together.
-exec "$QEMU" -M "${MACHINE:-nokia-c5,secure-apps=on,secure-key=$OUT/secure.key}" -kernel "$OUT/rom.bin" -initrd "$OUT/images.bin" -nographic -serial none -monitor none \
+[ -z "${AUDIO:-}" ] || set -- -audiodev "$AUDIO,id=snd" "$@"
+[ -z "${CARD:-}" ] || set -- -drive "if=none,id=card,format=raw,file=$CARD" "$@"
+exec "$QEMU" -M "${MACHINE:-nokia-c5,secure-apps=on,secure-key=$OUT/secure.key${AUDIO:+,audiodev=snd}}" -kernel "$OUT/rom.bin" -initrd "$OUT/images.bin" -nographic -serial none -monitor none \
   -drive if=none,id=flash,format=raw,file="$OUT/flash.img" -d unimp,guest_errors -D "$OUT/qemu.log" "$@"
