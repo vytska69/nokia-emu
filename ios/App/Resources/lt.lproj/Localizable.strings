@@ -118,6 +118,11 @@
 "reading" = "Telefono ekrano skaitymas";
 "reading.toggle" = "Skaityti %@ ekraną";
 "reading.footer" = "Reikalinga, kol telefone neveikia „Mobile Speak“. Kai „Mobile Speak“ ima kalbėti, išjunkite.";
+"jit" = "Greitasis režimas (JIT)";
+"jit.on" = "Įjungtas";
+"jit.off" = "Išjungtas";
+"jit.on.footer" = "Telefonas veiks visu greičiu.";
+"jit.off.footer" = "Telefonas veiks, bet lėčiau. JIT įjunkite prieš paleisdami telefoną, pavyzdžiui, su AltStore arba StikDebug.";
 "battery" = "Naudoti iPhone bateriją";
 "battery.footer" = "Telefonas rodo iPhone baterijos lygį ir įkrovimą. Išjungus rodoma pilna baterija.";
 "haptics" = "Vibracija spaudžiant";

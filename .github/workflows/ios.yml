@@ -23,7 +23,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - run: brew install xcodegen
+      - name: XcodeGen
+        run: |            # not from Homebrew, which compiles everything on Intel Macs
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/xg.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xg.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/xg.zip" -d "$RUNNER_TEMP" && echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       # the engine, with the caches of ios-engine.yml
       - id: engine
         uses: actions/cache@v4
@@ -34,7 +38,8 @@ jobs:
       - if: steps.engine.outputs.cache-hit != 'true'
         name: Engine
         run: |
-          brew install meson ninja pkgconf glib >/dev/null 2>&1 || true
+          pip install -q meson ninja pkgconf
+          command -v pkg-config || ln -s "$(command -v pkgconf)" "$(dirname "$(command -v pkgconf)")/pkg-config"
           ios/scripts/build-ios.sh out
       - name: App
         run: ios/build-ipa.sh out/Frameworks out/ipa ${{ github.run_number }}
@@ -62,7 +67,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: brew install xcodegen
+      - name: XcodeGen
+        run: |            # not from Homebrew, which compiles everything on Intel Macs
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/xg.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xg.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/xg.zip" -d "$RUNNER_TEMP" && echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Build
         run: |
           mkdir -p out && (cd ios && xcodegen generate --quiet)

@@ -44,11 +44,25 @@ final class PhoneViewController: FormViewController, UIDocumentPickerDelegate {
 
     private var isStarted: Bool { PhoneSession.current?.phone == phone }
 
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        // JIT is switched on from another app
+        NotificationCenter.default.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @objc private func cameBack() { if viewIfLoaded?.window != nil, presentedViewController == nil { reload() } }
+
     override func makeSections() -> [Section] {
         let ready = store.isReady, started = isStarted
         var sections = [Section(nil, footer: ready ? nil : L("phone.needsFirmware"), [
             .action(L(started ? "phone.return" : "phone.start"), enabled: ready) { [weak self] in self?.start() },
         ])]
+        #if !NOKIA_FAKE_ENGINE
+        if !started {
+            let fast = QemuEngine.shared.isJITAvailable
+            sections.append(Section(nil, footer: L(fast ? "jit.on.footer" : "jit.off.footer"), [.text(L("jit"), L(fast ? "jit.on" : "jit.off"))]))
+        }
+        #endif
         let version = Importer(folder: store.folder).prepared?.version
         sections.append(Section(L("firmware"), footer: L("firmware.footer"), [
             .text(L(ready ? "firmware.present" : "firmware.missing"), version),

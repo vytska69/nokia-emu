@@ -118,6 +118,11 @@
 "reading" = "Reading the phone's screen";
 "reading.toggle" = "Read the %@ screen";
 "reading.footer" = "Needed until Mobile Speak runs in the phone. Switch it off when Mobile Speak talks.";
+"jit" = "Fast mode (JIT)";
+"jit.on" = "On";
+"jit.off" = "Off";
+"jit.on.footer" = "The phone runs at full speed.";
+"jit.off.footer" = "The phone runs, but slower. Switch JIT on before starting the phone, for example with AltStore or StikDebug.";
 "battery" = "Use the iPhone's battery";
 "battery.footer" = "The phone shows the charge and the charging of the iPhone. When off, it shows a full battery.";
 "haptics" = "Vibrate on key presses";
