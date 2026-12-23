@@ -38,7 +38,7 @@ Start of the C5-00 until it rests, on the x86-64 server that also did other work
 | Engine | time | processor time |
 | --- | --- | --- |
 | JIT, without the changes for speed | 146-153 s | 133-149 s |
-| JIT | 57-65 s | 51-61 s |
+| JIT | 57-65 s, once 108 s | 51-61 s, once 78 s |
 | plain interpreter of QEMU (TCI) | about 390 s | about 385 s |
 
 A resting phone needs 0-1 % of the processor with JIT and 1-5 % with the plain interpreter. TCTI was not timed with the firmware on a real
@@ -59,7 +59,7 @@ The machine finds the pending interrupt in a bit mask and reads the flash in pie
 
 With the frameworks' sources built for Linux: start, keys, picture, sound, pause, quit, Mobile Speak speaking Lithuanian on the C5-00, and
 the start of the E52 up to its home screen; ten minutes with 69 keys. TCTI with the real firmware ran only on an emulated ARM computer, up to
-the question for the date. Not tested: any iPhone, and JIT permission under iOS.
+the question for the date. The speech of the E52 was not understood by the speech recogniser, before the changes for speed neither. A restart works. Not tested: any iPhone, and JIT permission under iOS.
 
 ## Sources
 
