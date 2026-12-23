@@ -9,7 +9,7 @@ Programoje nėra nei Nokia programinės įrangos, nei „Mobile Speak“. Viską
 ## Ko reikės
 
 - Kompiuterio su „Windows“ arba „macOS“ ir nemokamos „Apple“ paskyros.
-- Savo telefono programinės įrangos: aplanko arba ZIP failo su `.fpsx` failais. C5-00 turi būti RM-645, E52 – RM-469.
+- Savo telefono programinės įrangos: aplanko arba ZIP failo su `.fpsx` failais arba su `compressed_files.dpc`. C5-00 turi būti RM-645, E52 – RM-469.
 - Jei norite „Mobile Speak“: savo „Mobile Speak“ ir balso failų (`.sis` arba `.sisx`).
 - Apie 1,5 GB laisvos vietos kiekvienam telefonui.
 

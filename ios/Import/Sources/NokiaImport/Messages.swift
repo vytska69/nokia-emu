@@ -16,6 +16,8 @@ public enum ImportError: Error, Equatable, LocalizedError {
     case cancelled
     case noFirmware
     case missingPart(FirmwarePart)
+    /// The rofs2 files among which nothing chooses
+    case severalVariants([String])
     case unknownModel(String)                   // name of the core file
     case unsupportedModel(String)               // "RM-123"
     case notDownloaded(String)                  // a file that is still only in iCloud
@@ -45,6 +47,9 @@ public enum ImportError: Error, Equatable, LocalizedError {
         case .missingPart(let part):
             return language.pick("Programinė įranga nepilna: trūksta failo „\(part.rawValue)“ su galūne .fpsx.",
                                  "The firmware is incomplete: the \(part.rawValue) file ending in .fpsx is missing.")
+        case .severalVariants(let files):
+            return language.pick("Čia yra kelių regionų kalbos: \(files.joined(separator: ", ")). Palikite tik vieną „rofs2“ failą ir bandykite dar kartą.",
+                                 "Here are the languages of several regions: \(files.joined(separator: ", ")). Leave only one rofs2 file and try again.")
         case .unknownModel(let file):
             return language.pick("Iš failo pavadinimo neaišku, kuris tai telefonas: \(file).",
                                  "The file name does not say which phone this is: \(file).")

@@ -1,4 +1,4 @@
-/* The few things that are easier or faster in C: raw-deflate through zlib, SHA-1, the block checksum, and libarchive (for .rar and
+/* The few things that are easier or faster in C: raw-deflate through zlib, SHA-1, the block checksum, LZMA (lzma.c), and libarchive (for .rar and
  * .7z), which is looked up at run time because its headers are not in the iOS SDK. */
 #ifndef CIMPORT_H
 #define CIMPORT_H
@@ -31,5 +31,14 @@ nki_archive *nki_archive_open(const char *path);
 int nki_archive_next(nki_archive *a, const char **name, int64_t *size, int *encrypted);
 ssize_t nki_archive_read(nki_archive *a, void *data, size_t len);
 void nki_archive_close(nki_archive *a);
+
+/// An LZMA stream without a container and without an end mark, as in Nokia's .dpc files. `properties` are the usual five bytes.
+/// `fill` gives the next packed bytes: how many, 0 at the end, below 0 after an error. NULL when the properties make no sense.
+typedef struct nki_lzma nki_lzma;
+typedef long (*nki_fill)(void *context, uint8_t *buffer, size_t size);
+nki_lzma *nki_lzma_new(const uint8_t properties[5], nki_fill fill, void *context);
+void nki_lzma_free(nki_lzma *lzma);
+/// Unpacks exactly `size` bytes; `out` NULL skips them. 0, or -1 when the data is damaged or ends too early.
+int nki_lzma_read(nki_lzma *lzma, uint8_t *out, size_t size);
 
 #endif

@@ -19,6 +19,8 @@ public struct SourceFile {
         case file(URL)
         case zip(URL, ZipArchive.Entry)
         case archive(URL, Int)
+        /// In a .dpc file, which may itself be in an archive
+        case dpc(Dpc, Dpc.Entry)
     }
 
     /// Path inside the chosen folder or archive.
@@ -28,6 +30,7 @@ public struct SourceFile {
     let encrypted: Bool
 
     public var name: String { path.split(separator: "/").last.map(String.init) ?? path }
+    var isDpc: Bool { path.lowercased().hasSuffix(".dpc") }
     var folder: String { path.split(separator: "/").dropLast().joined(separator: "/") }
 
     func source() throws -> ByteSource {
@@ -36,6 +39,7 @@ public struct SourceFile {
         case .file(let url): return try FileSource(url)
         case .zip(let url, let entry): return try ZipSource(RawFile(reading: url), entry)
         case .archive(let url, let index): return try ArchiveSource(url, index: index)
+        case .dpc(let dpc, let entry): return DpcSource(dpc, entry)
         }
     }
 }
@@ -54,6 +58,11 @@ public struct FirmwarePackage {
     /// Without these the phone does not start.
     public var missing: [FirmwarePart] { [.core, .rofs2].filter { part in !files.contains { $0.part == part } } }
     public var core: SourceFile? { files.first { $0.part == .core }?.file }
+    /// Language files of several regions with nothing that says which one to take.
+    var variants: [String] {
+        let names = files.filter { $0.part == .rofs2 }.map { $0.file.name }
+        return names.count > 1 ? names : []
+    }
     var size: Int64 { files.reduce(0) { $0 + $1.file.size } }
 }
 
@@ -61,10 +70,12 @@ public enum Scanner {
     /// The firmware packages in what the user chose: folders, archives (.zip, and .rar or .7z where the system can open them) or the
     /// .fpsx files themselves. The most complete copy of each firmware comes first; never empty.
     public static func firmware(in urls: [URL], isCancelled: () -> Bool = { false }) throws -> [FirmwarePackage] {
-        let all = try files(in: urls, extensions: ["fpsx"], isCancelled: isCancelled)
+        let all = try files(in: urls, extensions: ["fpsx", "dpc", "vpl"], isCancelled: isCancelled)
         var groups: [(folder: String, files: [(part: FirmwarePart, file: SourceFile)])] = []
+        var lists: [(folder: String, file: SourceFile)] = []
         for (container, file) in all {
-            guard let part = part(of: file.name) else { continue }
+            if file.path.lowercased().hasSuffix(".vpl") { lists.append(("\(container)/\(file.folder)", file)) }
+            guard file.path.lowercased().hasSuffix(".fpsx"), let part = part(of: file.name) else { continue }
             let folder = "\(container)/\(file.folder)"
             if let i = groups.firstIndex(where: { $0.folder == folder }) {
                 groups[i].files.append((part, file))
@@ -87,6 +98,7 @@ public enum Scanner {
                 if !parts.contains(where: { $0.part == .rofs2 }), everything.filter({ $0.part == .core }).count == 1 {
                     parts = everything.filter { $0.part != .core }                        // each file in a folder of its own
                 }
+                parts = variant(parts, lists: lists.filter { $0.folder == group.folder }.map { $0.file })
                 packages.append(package([core] + parts, rm: rm ?? parts.lazy.compactMap { identity($0.file.name).rm }.first, version: version))
             }
         }
@@ -102,6 +114,20 @@ public enum Scanner {
     /// The Symbian applications (.sis, .sisx) in what the user chose, for the memory card.
     public static func applications(in urls: [URL], isCancelled: () -> Bool = { false }) throws -> [SourceFile] {
         try files(in: urls, extensions: ["sis", "sisx"], isCancelled: isCancelled).map { $0.file }
+    }
+
+    /// Nokia's packages hold the language files of several regions, all for the same place in the flash memory. The product's list (.vpl)
+    /// says which of them belong to it.
+    private static func variant(_ parts: [(part: FirmwarePart, file: SourceFile)], lists: [SourceFile]) -> [(part: FirmwarePart, file: SourceFile)] {
+        guard Set(parts.map { $0.part }).count < parts.count else { return parts }
+        for list in lists.sorted(by: { $0.name < $1.name }) where list.size < 1 << 20 {
+            var bytes = [UInt8](repeating: 0, count: Int(list.size))
+            guard let source = try? list.source(), (try? bytes.withUnsafeMutableBytes { try source.read(into: $0) }) == bytes.count else { continue }
+            let names = Set(String(decoding: bytes, as: UTF8.self).lowercased().components(separatedBy: CharacterSet(charactersIn: "<>")))
+            let chosen = parts.filter { names.contains($0.file.name.lowercased()) }
+            if chosen.contains(where: { $0.part == .rofs2 }) { return chosen }
+        }
+        return parts
     }
 
     private static func package(_ files: [(part: FirmwarePart, file: SourceFile)], rm: String?, version: String?) -> FirmwarePackage {
@@ -194,11 +220,28 @@ public enum Scanner {
             return !name.hasPrefix(".") && extensions.contains((name as NSString).pathExtension.lowercased())
         }
         // What can be read counts; say why something could not be read only when nothing was found.
-        if loose.isEmpty, packed.isEmpty {
+        if !(loose + packed).contains(where: { !$0.1.path.lowercased().hasSuffix(".vpl") }) {
             if let waiting { throw ImportError.notDownloaded(waiting) }
             if let failure { throw failure }
         }
-        return loose + packed
+        // Nokia's own packages hold the firmware files inside a .dpc file.
+        var found: [(String, SourceFile)] = []
+        for (container, file) in loose + packed {
+            guard file.isDpc else { found.append((container, file)); continue }
+            if isCancelled() { throw ImportError.cancelled }
+            do {
+                let dpc = try Dpc(file)
+                for entry in dpc.entries where wanted(entry.name) && !entry.name.lowercased().hasSuffix(".dpc") {
+                    let path = ([file.folder] + entry.name.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init))
+                        .filter { !$0.isEmpty }.joined(separator: "/")
+                    found.append((container, SourceFile(path: path, size: entry.size, place: .dpc(dpc, entry), encrypted: false)))
+                }
+            } catch let error as ImportError {
+                failure = failure ?? error
+            }
+        }
+        if found.isEmpty, let failure { throw failure }
+        return found
     }
 
     private enum ArchiveKind { case zip, other }

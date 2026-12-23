@@ -39,6 +39,7 @@ public struct Importer {
     public func run(_ package: FirmwarePackage, model: PhoneModel? = nil, replace: Bool = false,
                     progress: @escaping (ImportProgress) -> Void = { _ in }, isCancelled: @escaping () -> Bool = { false }) throws -> PreparedPhone {
         if let part = package.missing.first { throw ImportError.missingPart(part) }
+        if !package.variants.isEmpty { throw ImportError.severalVariants(package.variants) }
         let core = package.core!
         guard let model = model ?? package.model else {
             throw package.rm.map { ImportError.unsupportedModel($0) } ?? ImportError.unknownModel(core.name)

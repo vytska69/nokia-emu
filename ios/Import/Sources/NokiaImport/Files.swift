@@ -275,6 +275,114 @@ final class ArchiveSource: ByteSource {
     }
 }
 
+/// The compressed_files.dpc of Nokia's firmware packages: five bytes of LZMA properties, the list of the files, then all of them one
+/// after another in a single LZMA stream. The number between a file's name and its size is not used here.
+/// A file that begins after the last byte read goes on from there, so that the stream is not unpacked again for each file.
+final class Dpc {
+    struct Entry {
+        let name: String
+        let size: Int64
+        /// Where it begins in the unpacked data
+        let offset: Int64
+    }
+
+    /// Unpacks the stream from its beginning.
+    private final class Stream {
+        private let source: ByteSource
+        private let name: String
+        private var lzma: OpaquePointer?
+        private var error: Error?
+        private(set) var position: Int64 = 0
+
+        init(_ source: ByteSource, properties: [UInt8], name: String) throws {
+            self.source = source
+            self.name = name
+            lzma = nki_lzma_new(properties, { context, buffer, size in
+                let stream = Unmanaged<Stream>.fromOpaque(context!).takeUnretainedValue()
+                do { return try stream.source.read(into: UnsafeMutableRawBufferPointer(start: buffer, count: size)) } catch {
+                    stream.error = error
+                    return -1
+                }
+            }, Unmanaged.passUnretained(self).toOpaque())
+            if lzma == nil { throw ImportError.archiveUnsupported(name) }
+        }
+
+        deinit { nki_lzma_free(lzma) }
+
+        /// `buffer` nil skips the bytes.
+        func read(_ buffer: UnsafeMutableRawPointer?, _ count: Int) throws {
+            position += Int64(count)
+            if nki_lzma_read(lzma, buffer?.assumingMemoryBound(to: UInt8.self), count) != 0 { throw error ?? ImportError.damaged(name) }
+        }
+    }
+
+    let file: SourceFile
+    let entries: [Entry]
+    private var stream: Stream?
+
+    init(_ file: SourceFile) throws {
+        self.file = file
+        entries = try Dpc.header(file.source(), file.name).entries
+    }
+
+    private static func header(_ source: ByteSource, _ name: String) throws -> (properties: [UInt8], entries: [Entry]) {
+        func bytes(_ count: Int) throws -> [UInt8] {
+            var part = [UInt8](repeating: 0, count: count)
+            guard try part.withUnsafeMutableBytes({ try source.read(into: $0) }) == count else { throw ImportError.damaged(name) }
+            return part
+        }
+        let start = try bytes(9), count = start.u32(5)
+        guard count <= 4096 else { throw ImportError.damaged(name) }
+        var entries: [Entry] = [], offset: Int64 = 0
+        for _ in 0..<count {
+            let length = Int(try bytes(4).u32(0))
+            guard (1...1024).contains(length) else { throw ImportError.damaged(name) }
+            let raw = try bytes(length), size = Int64(clamping: try bytes(12).u64(4))
+            guard size <= 4 << 30 else { throw ImportError.damaged(name) }
+            entries.append(Entry(name: String(bytes: raw, encoding: .utf8) ?? String(raw.map { Character(UnicodeScalar($0)) }),
+                                 size: size, offset: offset))
+            offset += size
+        }
+        return (Array(start[..<5]), entries)
+    }
+
+    fileprivate func read(at offset: Int64, into buffer: UnsafeMutableRawBufferPointer) throws {
+        if stream == nil || stream!.position > offset {
+            stream = nil
+            let source = try file.source()
+            stream = try Stream(source, properties: Dpc.header(source, file.name).properties, name: file.name)
+        }
+        let stream = stream!
+        do {
+            while stream.position < offset { try stream.read(nil, Int(min(offset - stream.position, 1 << 24))) }
+            try stream.read(buffer.baseAddress!, buffer.count)
+        } catch {
+            self.stream = nil
+            throw error
+        }
+    }
+}
+
+final class DpcSource: ByteSource {
+    private let dpc: Dpc
+    private var at: Int64
+    private let end: Int64
+
+    init(_ dpc: Dpc, _ entry: Dpc.Entry) {
+        self.dpc = dpc
+        at = entry.offset
+        end = entry.offset + entry.size
+    }
+
+    func read(into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
+        let want = Int(min(Int64(buffer.count), end - at))
+        guard want > 0 else { return 0 }
+        try dpc.read(at: at, into: UnsafeMutableRawBufferPointer(rebasing: buffer[..<want]))
+        at += Int64(want)
+        return want
+    }
+}
+
 // Numbers in byte arrays. The callers check the bounds.
 extension Array where Element == UInt8 {
     func u16(_ at: Int) -> UInt16 { UInt16(self[at]) | UInt16(self[at + 1]) << 8 }

@@ -181,6 +181,65 @@ final class ImportTests: XCTestCase {
         XCTAssertEqual(error { try phone.run(try Scanner.firmware(in: [other, otherRofs])[0]) }, .unsupportedModel("RM-123"))
     }
 
+    /// Made with Python's lzma: the core, two language files and an empty file.
+    let dpc = [UInt8](Data(base64Encoded:
+        "XQAQAAAEAAAAGwAAAHJtNjQ1XzA3MS4wMDVfcHJkLmNvcmUuZnBzeAAAAAAoIwAAAAAAACQAAABybTY0NV8wNzEuMDA1XzAxLjAxX0FfcHJkLnJvZnMyLmZw" +
+        "c3gAAAAA9AEAAAAAAAAkAAAAcm02NDVfMDcxLjAwNV8wMi4wMV9CX3ByZC5yb2ZzMi5mcHN4AAAAAI4rAAAAAAAABQAAAEUuZGNwAAAAAAAAAAAAAAAAAAAC" +
+        "D1cCaMZ4ztgPkObrtt0fcGKwIScU+bGVilhgIXosrOd3mN9FhtqsaTRpDThkVeK3GBaqRBWZvqKQiwnWH8lH/+/emsaNvzPZtdRqrxbt9IO8aXTRI+bHhB4S" +
+        "m6Z1kFaQiXIaWH9aPoAGTFZlP3jrrdfGVTsfZ+OoN4oZmfJM5qXLAHGJW88WI4GS8fcHv5vu3PoWEw5R0BBpiD7e5L3DpuCVgytLqJV1mHobigJ0eKah/Gpg" +
+        "8KWtKshVxM8vBg9iG52FuRUcyJuUGWbUBiCGJqOtfGiEAi97jytXcjJWs9iID01/A1Y9w9War4y2pWgSIryM4Zg9NVt+L1vFxMsBfUW65J7Xc502x4lSBzXT" +
+        "w/7a2HYa00sXbWIat6ltnSlPVt4Zp+XxcZe7Paof2kjUMtUYTxxs6Z5I46rakcGFytTo19CTgbRLekEnyVlPpKgqpR8Lw+Rm+1+dwbZeIGe9AAdpnPsgGZDO" +
+        "/lc+NmbwKdNLJhdAAh/I437GmyhqH3LbHJqvL+MSw/rVVD9XlwxDLbfUwG2o3dwy61ydF399vk0N1lA1FS1KFmny9ipjbxAluD12q5dMrKFbpbIgGMgYbaYk" +
+        "4lI8D4OkpJ0DNG/FoHFLjmFnv3tHQcpJifXRjHMr+LZCyLaHyRNlQ5TY+JkSPtqYmesC+mVg7yqQwiZ34JfAoaF+criPwstVHzjJ740A/h1M1EgswTtmaGm+" +
+        "wOGR4/U6BbbdNUXHdGWZYxhj3xJI+jK0VOANASCrpx211adpRyGpnJHQI5Kc46ek4gCKW0ubheQLLf9t13rJ3V6NRn0iUnm/IkHrEFJIEPvMaRYkZsRyD71x" +
+        "keCcEeG7kIJiP9s70Ca5zlpIxlB0hW0+Jbv323nm6qh/KWhlB4Hpox5xOvTvP0X5E1t+ncDOu5bsJzy4UERE18V3bwdcCvCprTXw/s1pRDrQdm/ZCVncN2d3" +
+        "Y+u7NBfDw8Zme5eKh+3KC/UnawlnKUrQ8y/O/PC7IWeDmJFhbUHBU2Jr3nE9y77+/NP6qdMp00D8RajWt5w6xjILk9AnPqn4ZZWJivotZEcSBM+6mxHmcC+6" +
+        "+g3MxW1IvS4FWfSB1t7ivTpWKTa2gDaN36PUH2xv7xtvnuqPk3fv/ogGEb6SWnFSUsXJiriuEZBM2H0hPTCxanJ7EQhI02CpzW7JM+RCJT5ghdRotQEjSjpo" +
+        "8FRfZuq90FoGQTokT+tRoKErT0Lk0FZCU1wMZAhOaCVK5x6M2ZPlbJxn8m369ReR3aQcB2f+BdkuUEUwdiMprTqhJINXpSXE7Ff5l39Sr5haFIRjOfs/mKjK" +
+        "UF8uG+y+SKUqrSDyVX4HrXRnOhpeVyf//rGcRw==")!)
+
+    func testDpc() throws {
+        let url = folder.appendingPathComponent("compressed_files.dpc")
+        try Data(dpc).write(to: url)
+        let package = try Scanner.firmware(in: [folder])[0]
+        XCTAssertEqual(package.model, .c5)
+        XCTAssertEqual(package.files.map { $0.file.size }, [9000, 500, 11150])
+        func content(_ file: SourceFile, step: Int) throws -> [UInt8] {
+            let source = try file.source()
+            var all: [UInt8] = [], part = [UInt8](repeating: 0, count: step)
+            while case let got = try part.withUnsafeMutableBytes({ try source.read(into: $0) }), got > 0 { all += part[..<got] }
+            return all
+        }
+        var x = 1
+        let noise = (0..<500).map { _ -> UInt8 in
+            x = (x * 1103515245 + 12345) & 0x7fffffff
+            return UInt8(truncatingIfNeeded: x >> 16)
+        }
+        for step in [1, 777, 1 << 16] {
+            XCTAssertEqual(try content(package.files[0].file, step: step), (0..<9000).map { UInt8(truncatingIfNeeded: $0 * 7 + $0 / 251) })
+            XCTAssertEqual(try content(package.files[1].file, step: step), noise)
+            XCTAssertEqual(try content(package.files[2].file, step: step), (0..<400).flatMap { Array("line \($0 % 97) of the made-up file\n".utf8) })
+        }
+        // Two languages: the product's list chooses; without it nothing is guessed.
+        let importer = Importer(folder: folder.appendingPathComponent("phone"))
+        XCTAssertEqual(error { try importer.run(package) }, .severalVariants(package.files[1...].map { $0.file.name }))
+        try Data("<Name>RM645_071.005_prd.core.fpsx</Name><Name>rm645_071.005_02.01_B_prd.rofs2.fpsx</Name>".utf8)
+            .write(to: folder.appendingPathComponent("a.vpl"))
+        XCTAssertEqual(try Scanner.firmware(in: [folder])[0].files.map { $0.file.size }, [9000, 11150])
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("a.vpl"))
+
+        // Damage must give an error or other bytes, never a crash.
+        try Data(dpc.dropLast(200)).write(to: url)
+        XCTAssertEqual(error { _ = try content(try Scanner.firmware(in: [url])[0].files[2].file, step: 5000) }, .damaged("compressed_files.dpc"))
+        var random = SystemRandomNumberGenerator()
+        for _ in 0..<200 {
+            var bytes = dpc
+            for _ in 0..<2 { bytes[Int.random(in: 0..<bytes.count, using: &random)] = UInt8.random(in: 0...255, using: &random) }
+            try Data(bytes).write(to: url)
+            _ = error { for file in try Scanner.firmware(in: [url])[0].files { _ = try content(file.file, step: 5000) } }
+        }
+    }
+
     func testBrokenArchives() throws {
         let url = folder.appendingPathComponent("a.zip")
         for bytes in [[], Array("PK".utf8), [0x50, 0x4b, 5, 6] + [UInt8](repeating: 0xff, count: 18), [0x50, 0x4b, 3, 4] + [UInt8](repeating: 0, count: 400)] as [[UInt8]] {
