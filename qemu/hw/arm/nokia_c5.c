@@ -36,6 +36,7 @@
 #include "qemu/host-utils.h"
 #include "exec/address-spaces.h"
 #include "sysemu/block-backend.h"
+#include "sysemu/cpu-timers.h"
 #include "sysemu/reset.h"
 #include "sysemu/runstate.h"
 #include "ui/console.h"
@@ -551,6 +552,17 @@ static void c5_tone_request(const uint8_t *req)
     c5_tone.on = true;
     AUD_set_active_out(c5_tone.out, 1);
     timer_mod(c5_tone.timer, c5_tone.start + 5 * SCALE_MS);
+}
+
+/* is a sound being played or recorded? */
+static bool c5_pcm_busy(void)
+{
+    for (int n = 0; n < 4; n++) {
+        if (timer_pending(c5_pcm[n].timer)) {
+            return true;
+        }
+    }
+    return c5_tone.on;
 }
 
 static void c5_pcm_init(MachineState *machine)
@@ -1245,6 +1257,26 @@ static void c5_battery_tables(const uint8_t *image, size_t length)
     c5_bat.pullup = ldl_le_p(cal + 0xb8);
     c5_bat.curve = g_memdup2(curve, 4 * C5_BAT_PAIRS + 6);
     c5_cbus[2][2] |= C5_BATTERY_IN;
+}
+
+static uint32_t c5_busy_clock = 25;           /* see c5_clock_look() */
+
+static void c5_get_busy_clock(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &c5_busy_clock, errp);
+}
+
+static void c5_set_busy_clock(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    uint32_t value;
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < 5 || value > 100) {
+        error_setg(errp, "busy-clock is a percentage, 5 to 100");
+        return;
+    }
+    c5_busy_clock = value;
 }
 
 static void c5_get_battery(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
@@ -2566,6 +2598,7 @@ static void c5_window_reset(int n)
 {
     hwaddr base = c5_windows[n].base;
     memset(c5_window[n]->regs, 0, c5_windows[n].size);
+    memset(c5_window[n]->seen, 0, c5_windows[n].size / 4);                /* log the first accesses again */
     if (base <= 0x20032604 && 0x20032604 - base < c5_windows[n].size) {
         /* The power resource manager starts out assuming PLL 1; the loader must have set it to one of the levels. */
         c5_window[n]->regs[(0x20032604 - base) >> 2] = C5_PLL(82, 6);
@@ -2996,6 +3029,40 @@ static void c5_ignore_startup_check(void)
  * start. On the phone the loader, which is not run here, may do this. That the energy management ASIC goes back to its first state
  * too is assumed. The battery, the card in the slot and this phone's random key stay.
  */
+#ifdef CPU_CLOCK_HAS_RATE       /* qemu/patches/clock-rate.patch */
+/*
+ * `sysstart` gives each program a fixed time to start and goes on without the ones that are late. On a host slower than the phone, or
+ * busy with something else, ApsExe.exe is late; then ATSoundServer.exe ends with KErrNotFound, EikSrvs.exe waits for
+ * KeySoundServerSemaphore for ever, and the phone stays at the logo. So while the processor has been busy all the time for a quarter
+ * of a second, the time of the phone runs slower (busy-clock=PERCENT, 100 is off). An idle phone has the real time, and so has one that plays or records, because sound
+ * at a quarter of its speed is chopped. It ends when the phone has once been idle for most of two seconds, which is when it waits for
+ * the date or shows the standby screen; later it would only make menus slow.
+ */
+#define C5_CLOCK_LOOKS  25
+static struct {
+    QEMUTimer *timer;
+    uint32_t idle;                      /* the last looks at the processor, a bit is 1 when it slept */
+    bool slow, started;
+    int looks, idle_looks;              /* in these two seconds */
+} c5_clock;
+
+static void c5_clock_look(void *opaque)
+{
+    c5_clock.idle = (c5_clock.idle << 1 | first_cpu->halted) & MAKE_64BIT_MASK(0, C5_CLOCK_LOOKS);
+    c5_clock.idle_looks += c5_clock.idle & 1;
+    if (++c5_clock.looks == 200) {
+        c5_clock.started |= c5_clock.idle_looks > 160;
+        c5_clock.looks = c5_clock.idle_looks = 0;
+    }
+    bool slow = !c5_clock.started && ctpop32(c5_clock.idle) <= 1 && c5_busy_clock < 100 && !c5_pcm_busy();
+    if (slow != c5_clock.slow) {
+        c5_clock.slow = slow;
+        cpu_set_clock_rate(slow ? c5_busy_clock * 256 / 100 : 256);
+    }
+    timer_mod(c5_clock.timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 10);
+}
+#endif
+
 #define C5_STATE(x) { &(x), sizeof(x) }
 static const struct { void *at; size_t size; } c5_state[] = {
     C5_STATE(c5_intc), C5_STATE(c5_swi), C5_STATE(c5_pcm_event), C5_STATE(c5_timer), C5_STATE(c5_pll1_off), C5_STATE(c5_slaves),
@@ -3008,6 +3075,10 @@ static void *c5_first_state[ARRAY_SIZE(c5_state)];
 
 static void c5_reset(void *opaque)
 {
+#ifdef CPU_CLOCK_HAS_RATE
+    c5_clock.started = false;
+    c5_clock.looks = c5_clock.idle_looks = 0;
+#endif
     for (int n = 0; n <= C5_NTIMER; n++) {
         timer_del(c5_timer[n].timer);
     }
@@ -3172,6 +3243,10 @@ static void nokia_c5_init(MachineState *machine)
     c5_pa_init();
     c5_keypad_init(machine->kernel_filename);
     qemu_register_reset(c5_reset, NULL);
+#ifdef CPU_CLOCK_HAS_RATE
+    c5_clock.timer = timer_new_ms(QEMU_CLOCK_REALTIME, c5_clock_look, NULL);
+    c5_clock_look(NULL);
+#endif
 
     /* The loader stub: L2 Aux Control and enable, MVBAR (the monitor below), r2 = record list, r0 = r1 = r3 = 0, then the ROM. */
     static uint8_t stub[0x44];
@@ -3332,6 +3407,8 @@ static void nokia_c5_machine_init(MachineClass *mc)
     mc->default_ram_id = "c5.sdram";
     mc->ignore_memory_transaction_failures = false;
     machine_add_audiodev_property(mc);
+    object_class_property_add(OBJECT_CLASS(mc), "busy-clock", "uint32", c5_get_busy_clock, c5_set_busy_clock, NULL, NULL);
+    object_class_property_set_description(OBJECT_CLASS(mc), "busy-clock", "speed of time in percent while the processor is always busy (default 25)");
     object_class_property_add(OBJECT_CLASS(mc), "battery", "uint8", c5_get_battery, c5_set_battery, NULL, NULL);
     object_class_property_set_description(OBJECT_CLASS(mc), "battery", "charge of the battery in percent (100); can be set at run time");
     object_class_property_add_bool(OBJECT_CLASS(mc), "charging", c5_get_charging, c5_set_charging);

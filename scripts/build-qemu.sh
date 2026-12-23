@@ -21,6 +21,10 @@ config NOKIA_C5
     select UNIMP
     select PL310
 K
+# a clock that can run slower while the host cannot keep up, see c5_clock_look()
+grep -q CPU_CLOCK_HAS_RATE "$QEMU/include/sysemu/cpu-timers.h" || patch -d "$QEMU" -p1 < "$HERE/qemu/patches/clock-rate.patch"
+# address spaces and jumps in QEMU's processor made for how Symbian uses them
+grep -q CPU_HAS_TLB_CONTEXTS "$QEMU/include/hw/core/cpu.h" || patch -d "$QEMU" -p1 < "$HERE/ios/Engine/patches/0003-speed.patch"
 # libopenvg.dll makes its drawing code at run time and writes CLZ as e1600010 with the registers put in (0x820f10bc on the E52, 0x81edb8ec
 # on the C5-00), so with 0 in the two fields that the ARM manual wants to be 1. QEMU refuses that; the E52's icon server then dies and
 # the phone resets. Taken from the firmware: the phone's core runs it as CLZ.

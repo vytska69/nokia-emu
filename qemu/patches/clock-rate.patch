@@ -1,0 +1,66 @@
+--- a/include/sysemu/cpu-timers.h
++++ b/include/sysemu/cpu-timers.h
+@@ -94,6 +94,12 @@
+  */
+ int64_t cpu_get_clock(void);
+ 
++/*
++ * Run QEMU_CLOCK_VIRTUAL at rate/256 of real time. Caller must hold BQL.
++ */
++#define CPU_CLOCK_HAS_RATE
++void cpu_set_clock_rate(int rate);
++
+ void qemu_timer_notify_cb(void *opaque, QEMUClockType type);
+ 
+ /* get/set VIRTUAL clock and VM elapsed ticks via the cpus accel interface */
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -70,13 +70,38 @@
+     return ticks;
+ }
+ 
++/*
++ * The host clock that the VM's time is made of: 256 is the speed of real time. Changed under vm_clock_seqlock.
++ */
++static int64_t vm_host_rate = 256, vm_host_from, vm_host_base;
++
++static int64_t vm_host_clock(void)
++{
++    int64_t now = get_clock();
++
++    return vm_host_rate == 256 ? now + vm_host_base - vm_host_from
++                               : vm_host_base + (now - vm_host_from) * vm_host_rate / 256;
++}
++
++/* Caller must hold BQL */
++void cpu_set_clock_rate(int rate)
++{
++    seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                       &timers_state.vm_clock_lock);
++    vm_host_base = vm_host_clock();
++    vm_host_from = get_clock();
++    vm_host_rate = rate;
++    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                         &timers_state.vm_clock_lock);
++}
++
+ int64_t cpu_get_clock_locked(void)
+ {
+     int64_t time;
+ 
+     time = timers_state.cpu_clock_offset;
+     if (timers_state.cpu_ticks_enabled) {
+-        time += get_clock();
++        time += vm_host_clock();
+     }
+ 
+     return time;
+@@ -109,7 +134,7 @@
+                        &timers_state.vm_clock_lock);
+     if (!timers_state.cpu_ticks_enabled) {
+         timers_state.cpu_ticks_offset -= cpu_get_host_ticks();
+-        timers_state.cpu_clock_offset -= get_clock();
++        timers_state.cpu_clock_offset -= vm_host_clock();
+         timers_state.cpu_ticks_enabled = 1;
+     }
+     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
