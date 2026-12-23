@@ -1,4 +1,5 @@
-# The app: NokiaEmu.ipa, not signed (AltStore signs it with the user's own Apple ID), published in the release "ios-latest".
+# The app: NokiaEmu.ipa, not signed (AltStore signs it with the user's own Apple ID), an artifact of each run;
+# in the release "ios-latest" when the owner asks for it.
 # There is no firmware in it, nor in this repository; the user imports his own in the app.
 name: iOS app
 on:
@@ -6,6 +7,8 @@ on:
     branches: [main]
     paths: ['ios/**', 'qemu/**', '!**/test/**', '!**/Tests/**', '!ios/scripts/build-host.sh', '!**.md']
   workflow_dispatch:
+    inputs:
+      publish: { description: 'Publish the IPA in the release "ios-latest"', type: boolean, default: false }
 permissions:
   contents: write            # the release
 # one build at a time; of the pushes in the meantime only the newest is built afterwards
@@ -48,7 +51,9 @@ jobs:
         run: ios/build-ipa.sh out/Frameworks out/ipa ${{ github.run_number }}
       - uses: actions/upload-artifact@v4
         with: { name: NokiaEmu, path: out/ipa/NokiaEmu.ipa, if-no-files-found: error }
+      # Publishing is the owner's decision: only when he starts the workflow himself and ticks the box.
       - name: Release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           there=$(gh release view ios-latest --json body --jq .body 2>/dev/null | sed -n 's/^Build \([0-9]*\)\..*/\1/p')
