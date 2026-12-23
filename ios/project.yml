@@ -1,0 +1,75 @@
+# XcodeGen project (https://github.com/yonaskolb/XcodeGen): cd ios && xcodegen
+# NokiaEmu   the app with the emulator. Put NokiaEngine, NokiaJIT and NokiaTCTI .framework into ios/Frameworks first.
+# NokiaDemo  the same app with a stand-in for the emulator, for the simulator and to check that the sources compile.
+name: NokiaEmu
+options:
+  bundleIdPrefix: lt.nokiaemu
+  deploymentTarget:
+    iOS: "15.0"
+  developmentLanguage: lt
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    SWIFT_OBJC_BRIDGING_HEADER: App/Bridging.h
+    CODE_SIGN_STYLE: Automatic
+packages:
+  NokiaImport:
+    path: Import
+targetTemplates:
+  App:
+    type: application
+    platform: iOS
+    sources:
+      - path: App/Core
+      - path: App/UI
+      - path: App/Support
+      - path: App/Resources
+      - path: Setup
+        excludes: ["**/Tests/**", "**/*.md", "**/Package.swift", "**/*.py", "**/.*"]
+    dependencies:
+      - package: NokiaImport
+        product: NokiaImport
+    info:
+      path: App/Info-${target_name}.plist
+      properties:
+        CFBundleDisplayName: Nokia telefonai
+        CFBundleLocalizations: [lt, en]
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        UIRequiredDeviceCapabilities: [arm64]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # the phones and their memory cards in the Files app, for copies
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+targets:
+  NokiaEmu:
+    templates: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: lt.nokiaemu.app
+        HEADER_SEARCH_PATHS: ["$(SRCROOT)/Engine"]
+        SUPPORTED_PLATFORMS: iphoneos
+    dependencies:
+      - framework: Frameworks/NokiaEngine.framework
+        embed: true
+      # loaded by NokiaEngine at run time, so embedded but not linked
+      - framework: Frameworks/NokiaJIT.framework
+        embed: true
+        link: false
+      - framework: Frameworks/NokiaTCTI.framework
+        embed: true
+        link: false
+  NokiaDemo:
+    templates: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: lt.nokiaemu.demo
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) NOKIA_FAKE_ENGINE"
+        GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", NOKIA_FAKE_ENGINE=1]
