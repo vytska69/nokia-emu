@@ -1,0 +1,35 @@
+{
+  "name": "Nokia telefonai",
+  "subtitle": "Nokia C5-00 ir E52 jūsų iPhone telefone",
+  "iconURL": "https://raw.githubusercontent.com/vytska69/nokia-emu/main/ios/App/Assets.xcassets/AppIcon.appiconset/icon.png",
+  "website": "https://github.com/vytska69/nokia-emu",
+  "tintColor": "#123460",
+  "apps": [
+    {
+      "name": "Nokia telefonai",
+      "bundleIdentifier": "lt.nokiaemu.app",
+      "developerName": "nokia-emu",
+      "subtitle": "Nokia C5-00 ir E52 emuliatorius, pritaikytas „VoiceOver“",
+      "localizedDescription": "Programa paleidžia tikrą Nokia C5-00 arba E52 programinę įrangą, kurią įkeliate patys. Programoje Nokia programinės įrangos nėra.\n\nVisu greičiu telefonas veikia tik įjungus JIT. Instrukcija: https://github.com/vytska69/nokia-emu/blob/main/docs/ios.md\n\nPirminis kodas (GPL-2.0): https://github.com/vytska69/nokia-emu",
+      "iconURL": "https://raw.githubusercontent.com/vytska69/nokia-emu/main/ios/App/Assets.xcassets/AppIcon.appiconset/icon.png",
+      "tintColor": "#123460",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "0.2.16",
+          "buildVersion": "16",
+          "date": "2026-12-23T07:43:47Z",
+          "downloadURL": "https://github.com/vytska69/nokia-emu/releases/download/ios-latest/NokiaEmu.ipa",
+          "size": 11393519,
+          "sha256": "9c6ce7811dd99c8a7163addf8d83989e09566a6eed60042531106ff75576bcca",
+          "minOSVersion": "15.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ],
+  "news": []
+}
