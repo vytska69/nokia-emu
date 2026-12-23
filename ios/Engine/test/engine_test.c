@@ -78,7 +78,7 @@ int main(int argc, char **argv)
 {
     const char *prefix = "engine";
     double seconds = 60;
-    struct { double at; char what; char text[32]; int a, b; } todo[64];
+    struct { double at; char what; char text[32]; int a, b; } todo[256];
     int count = 0, option;
     while ((option = getopt(argc, argv, "e:o:t:k:b:p:")) != -1) {
         double at;
@@ -93,7 +93,7 @@ int main(int argc, char **argv)
         case 'p': if (sscanf(optarg, "%lf:%d", &at, &a) != 2) return 2; break;
         default: return 2;
         }
-        if (count == 64) return 2;
+        if (count == 256) { fprintf(stderr, "too many events\n"); return 2; }
         todo[count].at = at; todo[count].what = option; todo[count].a = a; todo[count].b = b;
         strcpy(todo[count++].text, key);
     }

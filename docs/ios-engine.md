@@ -28,6 +28,8 @@ code, and reading of a device. Shortest of 8 runs, milliseconds:
 | --- | --- | --- | --- | --- |
 | x86-64 server | JIT, QEMU without `0003-speed.patch` | 225 | 2847 | 270 |
 | x86-64 server | JIT | 217 | 1025 | 117 |
+| Apple M1 (virtual machine of GitHub) | JIT | 171 | 681 | 91 |
+| Apple M1 (virtual machine of GitHub) | TCTI | 1162 | 852 | 103 |
 | arm64 server (Neoverse N2) | JIT | 173 | 927 | 129 |
 | arm64 server (Neoverse N2) | TCTI | 1654 | 1162 | 144 |
 

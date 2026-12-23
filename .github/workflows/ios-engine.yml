@@ -19,8 +19,8 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: 1
 jobs:
   ios:
-    runs-on: macos-15
-    timeout-minutes: 90
+    runs-on: macos-15-intel        # Macs with Apple silicon are often all busy; for an iPhone it makes no difference
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,7 +37,8 @@ jobs:
         name: Build
         run: |
           set -o pipefail
-          brew install meson ninja pkgconf glib >/dev/null 2>&1 || true
+          pip install -q meson ninja pkgconf
+          command -v pkg-config || ln -s "$(command -v pkgconf)" "$(dirname "$(command -v pkgconf)")/pkg-config"
           ( sw_vers; xcodebuild -version; time ios/scripts/build-ios.sh out ) 2>&1 | tee ci-log.txt
       - run: tar cf Frameworks.tar -C out Frameworks && ls -la Frameworks.tar
       - uses: actions/upload-artifact@v4
