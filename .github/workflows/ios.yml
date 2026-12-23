@@ -8,9 +8,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: write            # the release
-concurrency:
-  group: ios-app-2-${{ github.ref }}
-  cancel-in-progress: true
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -46,11 +43,13 @@ jobs:
       - name: Release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          if gh release view ios-latest --json body --jq .body 2>/dev/null | grep -q "$GITHUB_SHA"; then echo "published already"; exit 0; fi
+          there=$(gh release view ios-latest --json body --jq .body 2>/dev/null | sed -n 's/^Build \([0-9]*\)\..*/\1/p')
+          if [ "${there:-0}" -ge "$GITHUB_RUN_NUMBER" ]; then echo "build $there is published already"; exit 0; fi
           cat > notes.md <<X
           NokiaEmu for iPhone, iOS 15 and later. Not signed: install it with AltStore.
           It contains no Nokia software; you need your own firmware files.
-          Built from commit $GITHUB_SHA. The emulator is QEMU 9.2.4 (GPL-2.0) with the changes in \`qemu/\` and \`ios/Engine/\` of that commit;
+          Build $GITHUB_RUN_NUMBER.
+          Made from commit $GITHUB_SHA. The emulator is QEMU 9.2.4 (GPL-2.0) with the changes in \`qemu/\` and \`ios/Engine/\` of that commit;
           \`ios/scripts/build-ios.sh\` builds it.
           X
           gh release view ios-latest >/dev/null 2>&1 || gh release create ios-latest --target "$GITHUB_SHA" --prerelease --title "NokiaEmu iOS" --notes-file notes.md
