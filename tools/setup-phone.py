@@ -7,7 +7,7 @@
 Start the phone first (scripts/run-c5.sh ... -qmp unix:QMP.sock,server=on,wait=off). The memory card must hold the user's own voice and
 screen reader. SOUND.wav is the file of "-audiodev wav", from which the tool hears whether the phone speaks. It needs swiftc in PATH; the
 program is built once into build/. Steps: k=KEY press, K=KEY long press, wN wait N seconds, read print the text on the screen,
-still wait until the picture stands still, c=NAME move to this entry of a list or menu (~ for a space), menu open the main menu, card open the memory card, i=FILE install it from the card, installdate and today set the date, s=FILE.png save the screen.
+still wait until the picture stands still, c=NAME move to this entry of a list or menu (~ for a space), menu open the main menu, card open the memory card, i=FILE install it from the card, j=FILE go on with an installation that has begun, installdate and today set the date, s=FILE.png save the screen.
 """
 import argparse
 import hashlib

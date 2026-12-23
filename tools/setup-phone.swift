@@ -49,7 +49,7 @@ if !a[5].isEmpty {
             let chooser = PhoneSetup(hands: hands, plan: PhoneSetup.Plan()) { _ in }
             do { try chooser.choose([s.dropFirst(2).replacingOccurrences(of: "~", with: " ")]) } catch { link.say("not found: \(s)") }
         }
-        else if ["menu", "card", "installdate", "today"].contains(s) || s.hasPrefix("i=") {
+        else if ["menu", "card", "installdate", "today"].contains(s) || s.hasPrefix("i=") || s.hasPrefix("j=") {
             var plan = PhoneSetup.Plan()
             plan.reader = "x"
             plan.done = Set(a[7].split(separator: "|").map(String.init))
@@ -60,6 +60,7 @@ let setup = PhoneSetup(hands: hands, plan: plan) { link.say("step " + $0.lt) }
                 case "menu": try setup.openMenu()
                 case "card": try setup.openCard()
                 case _ where s.hasPrefix("i="): try setup.install(String(s.dropFirst(2)), called: SetupMessage("Diegiama.", "Installing."))
+                case _ where s.hasPrefix("j="): try setup.followInstaller(String(s.dropFirst(2)))
                 case "today": try setup.setClock(to: Date())
                 default: try setup.setClock(to: setup.installationDate)
                 }

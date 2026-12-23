@@ -201,6 +201,10 @@ public final class FontScreenReader: ScreenReader {
             for y in 0..<h { for x in 0..<w where near(frame.pixels[y * w + x], color, 16) { mask.set(x, y) } }
             chains += read(mask, color, frame)
         }
+        // Rows of dashes and dots, which edges look like, must not take the place of the text.
+        func letters(_ c: Chain) -> Int { c.hits.filter { sets[c.set].templates[$0.t].scalar.properties.isAlphabetic }.count }
+        func digits(_ c: Chain) -> Int { c.hits.filter { sets[c.set].templates[$0.t].scalar.properties.numericType != nil }.count }
+        chains.removeAll { (letters($0) + digits($0)) * 2 < $0.hits.count }
         chains.sort { $0.score > $1.score }
         // Two readings of the same place: keep the one that explains more pixels.
         var kept: [(Chain, Box)] = []
@@ -209,12 +213,9 @@ public final class FontScreenReader: ScreenReader {
             if !kept.contains(where: { overlap($0.1, b) }) { kept.append((c, b)) }
         }
         // A single letter inside a picture is not text, unless words in the same letters and colour are on the screen too.
-        func letters(_ c: Chain) -> Int { c.hits.filter { sets[c.set].templates[$0.t].scalar.properties.isAlphabetic }.count }
         let words = kept.filter { letters($0.0) >= 3 }.map { $0.0 }
         kept.removeAll { (c, _) in
-            let t = sets[c.set].templates, digits = c.hits.filter { t[$0.t].scalar.properties.numericType != nil }.count
-            if (letters(c) + digits) * 2 < c.hits.count { return true }
-            return letters(c) == 1 && digits == 0 && !words.contains { $0.set == c.set && near($0.color, c.color, 24) }
+            letters(c) == 1 && digits(c) == 0 && !words.contains { $0.set == c.set && near($0.color, c.color, 24) }
         }
         return lines(kept, frame)
     }
@@ -555,14 +556,14 @@ public final class FontScreenReader: ScreenReader {
             marked = dark.count != bright.count ? (dark.count < bright.count ? dark : bright) : (isLight ? dark : bright)
         }
         for k in marked { l[k].isHighlighted = true }
-        // The choices of a setting (Mobile Speak's voices) stand in a pale box, and the bar of the chosen one is white.
-        let pale = bright.filter { l[$0].frame.x > 50 }
-        if pale.count >= 2, pale.count < 8, pale.allSatisfy({ abs(l[$0].frame.x - l[pale[0]].frame.x) <= 2 }) {
-            let white = pale.filter { light(l[$0].background) > 2450 }, rest = pale.filter { light(l[$0].background) <= 2450 }
-            if white.count == 1, let least = rest.map({ light(l[$0].background) }).min(), let most = rest.map({ light(l[$0].background) }).max(),
-               most - least < 60, 2550 - most > 150 {
-                for k in l.indices { l[k].isHighlighted = k == white[0] }
-            }
+        // The choices of a setting (Mobile Speak's voices) stand in a box of their own. The bar of the chosen one is white in a pale box
+        // (C5-00) or dark in a brown one (E52), and the letters keep their colour.
+        for box in [bright, dark].map({ $0.filter { l[$0].frame.x > 50 } }) {
+            guard box.count >= 3, box.count < 8, box.allSatisfy({ abs(l[$0].frame.x - l[box[0]].frame.x) <= 2 }) else { continue }
+            let levels = box.map { light(l[$0].background) }, middle = levels.sorted()[box.count / 2]
+            let far = box.indices.filter { abs(levels[$0] - middle) > 60 }
+            guard far.count == 1, abs(levels[far[0]] - middle) > 150 else { continue }
+            for k in l.indices { l[k].isHighlighted = k == box[far[0]] }
         }
     }
 }

@@ -37,11 +37,12 @@ public final class PhoneSetup {
     private var calendar: Calendar = { var c = Calendar(identifier: .gregorian); c.timeZone = .current; return c }()
     /// The date that the date question gets; changes during the setup.
     private var wanted: Date
+    private var installs: Bool { [plan.voice, plan.reader].contains { $0 != nil && !plan.done.contains($0!) } }
 
     public init(hands: PhoneHands, plan: Plan, tell: @escaping (SetupMessage) -> Void) {
         (self.hands, self.plan, self.tell) = (hands, plan, tell)
         wanted = plan.now
-        if plan.reader != nil { wanted = installationDate }
+        if installs { wanted = installationDate }
     }
 
     /// Today's day and month in the last year in which the package can be installed.
@@ -73,8 +74,10 @@ public final class PhoneSetup {
         static let clock = ["Laikrodis", "Clock"]
         static let settings = ["Parametrai", "Settings"]
         static let dateAndTime = ["Data ir laikas", "Date and time", "Date & time"]
+        static let timeRow = ["Laikas", "Time"]
         static let dateRow = ["Data", "Date"]
-        static let office = ["Raštinė", "Office"]
+        /// The reader loses the letters that have grown together in the small "Office" under the icon.
+        static let office = ["Raštinė", "Office", "ice", "0 ice", "Oice"]
         static let fileManager = ["Fail. tvark.", "File mgr.", "File manager"]
         static let card = ["NO NAME", "Atminties kort.", "Atminties kortelė", "Memory card"]
         static let ok = ["Gerai", "OK", "Ok"]
@@ -82,7 +85,7 @@ public final class PhoneSetup {
         static let configure = ["Konfigūruoti Mobile Speak", "Configure Mobile Speak"]
         static let start = ["Paleisti Mobile Speak", "Start Mobile Speak"]
         static let inUse = [", Įjun", ", On", ", Enabled", ", Active"]
-        static let setProfile = ["Nustatyti aplinką", "Edit profile", "Set profile", "Configure profile"]
+        static let setProfile = ["Nustatyti aplinką", "Customize profile"]
         static let voice = ["Balsas", "Voice"]
         static let warning = ["Perspėj. apie saugumą", "Security warning"]
         static let agree = ["Taip", "Yes", "Tęsti", "Continue", "Rinktis", "Select", "Gerai", "OK", "Sutikti", "Accept", "Agree"]
@@ -110,6 +113,13 @@ public final class PhoneSetup {
         if moved { try setClock(to: plan.now) }
         tell(SetupMessage("Paleidžiamas „Mobile Speak“ ir parenkamas balsas.", "Starting Mobile Speak and choosing the voice."))
         try again(2, startSpeech)
+        // It has to go on speaking outside its own settings, too, before the user is told so.
+        try openMenu()
+        hands.pause(5 * hands.pace)
+        guard speaks() else {
+            throw fail("„Mobile Speak“ įdiegtas, bet nutilo. Gali padėti telefono išjungimas ir įjungimas arba reikėti licencijos.",
+                       "Mobile Speak is installed but fell silent. Turning the phone off and on may help, or it needs a licence.", hands.still())
+        }
         try goIdle()
         tell(SetupMessage("Telefonas paruoštas. „Mobile Speak“ kalba.", "The phone is ready. Mobile Speak is speaking."))
     }
@@ -204,10 +214,11 @@ public final class PhoneSetup {
             guard s.softKeys.left != nil || s.softKeys.right != nil else { continue }
             unknown = s.signature == last ? unknown + 1 : 0
             last = s.signature
-            if unknown == 12 {
+            if unknown > 0, unknown % 6 == 0 {                     // back out; some dialogs do not take the first key
                 trace("unknown: " + s.spoken)
                 hands.press("f2")
-            } else if unknown > 24 { break }
+            }
+            if unknown > 40 { break }
         }
         throw fail("Telefonas nepasiekė pradinio ekrano.", "The phone did not reach its idle screen.", hands.still())
     }
@@ -225,6 +236,8 @@ public final class PhoneSetup {
             hands.pause(0.7)
             hands.press("kp_multiply")
             _ = hands.wait(8) { !$0.softKeysAre(Words.unlock) }
+        } else if s.contains(Words.emergency), s.softKeys.left != nil {      // a note, which lies on top of the questions below
+            _ = hands.pressAndWait("f1", limit: 20)
         } else if s.contains(Words.region) {
             tell(SetupMessage("Pasirenkamas regionas: Lietuva.", "Choosing the region: Lithuania."))
             // the list has a search field: three times key 5 is L; the arrows do it alone when that went wrong
@@ -241,12 +254,14 @@ public final class PhoneSetup {
             try confirm("f1", gone: Words.restart)
         } else if s.contains(Words.language), s.body.contains(where: { Words.lithuanian.contains($0.text) }) || s.contains(["English"]) {
             tell(SetupMessage("Pasirenkama lietuvių kalba.", "Choosing the Lithuanian language."))
-            _ = try choose(Words.lithuanian)
+            // Not every phone has it (the English C5-00 has six languages of the west): then English. The list wraps around at its end.
+            do { _ = try choose(Words.lithuanian, limit: 25) } catch SetupError.stuck {
+                tell(SetupMessage("Šiame telefone lietuvių kalbos nėra, paliekama anglų kalba.", "This phone has no Lithuanian, it stays in English."))
+                _ = try choose(["English"], limit: 25)
+            }
             try confirm("f1", gone: ["English"])
         } else if s.contains(Words.enhancement) {
             try confirm("f1", gone: Words.enhancement)
-        } else if s.contains(Words.emergency), s.softKeys.left != nil {
-            _ = hands.pressAndWait("f1", limit: 20)
         } else if let right = s.softKeys.right, Words.no.contains(right) {
             _ = hands.pressAndWait("f2", limit: 20)
         } else if s.contains(Words.updates) {
@@ -386,13 +401,19 @@ public final class PhoneSetup {
         hands.press("ret")
         guard hands.wait(20, for: { self.fields($0, below: Words.date)?.count == 3 }) != nil else { throw fail("Datos pakeisti nepavyko.", "Could not change the date.", hands.still()) }
         try setDate(hands.still())
+        // a restart loses the time, too
+        try choose(Words.timeRow)
+        hands.press("ret")
+        guard hands.wait(20, for: { self.fields($0, below: Words.time)?.count == 2 }) != nil else { throw fail("Laiko pakeisti nepavyko.", "Could not change the time.", hands.still()) }
+        try setTime(hands.still())
         try goIdle()
     }
 
     /// File manager, memory card.
     func openCard() throws {
         try openMenu()
-        try open(Words.applications)
+        // in the main menu of the E52, in the applications of the C5-00
+        if !hands.still().body.contains(where: { PhoneSetup.same($0.text, Words.office) }) { try open(Words.applications) }
         try open(Words.office)
         try open(Words.fileManager)
         if !Words.card.contains(hands.still().title ?? "") { try open(Words.card) }
@@ -401,13 +422,26 @@ public final class PhoneSetup {
     /// Installs a package from the memory card with the phone's own installer. Its warnings are passed on to the user.
     func install(_ name: String, called: SetupMessage) throws {
         tell(called)
-        try again {
+        // The question about the language may come late, and the restart after it loses the date.
+        try goIdle()
+        if !showsDate(wanted) { try setClock(to: wanted) }
+        try again { try self.installOnce(name) }
+    }
+
+    private func installOnce(_ name: String) throws {
+        do {
             try self.openCard()
             let list = try self.choose([name])
             self.hands.press("ret")
             guard self.hands.wait(60, for: { $0.signature != list.signature }) != nil else { throw self.fail("Diegimas neprasideda.", "The installation does not start.", self.hands.still()) }
         }
+        try followInstaller(name)
+    }
+
+    /// Answers the installer until the list of files is free again.
+    func followInstaller(_ name: String) throws {
         let end = hands.now() + 900 * hands.pace
+        tell(SetupMessage("Telefonas ruošiasi diegti. Tai gali trukti kelias minutes.", "The phone is preparing the installation. This can take some minutes."))
         var asked = 0, tries = 0, warned = false, freeSince: Double?
         while hands.now() < end {
             try check()
@@ -416,6 +450,11 @@ public final class PhoneSetup {
             if Words.options.contains(left) {
                 if s.contains(Words.refused), Words.close.contains(s.softKeys.right ?? "") { hands.pressAndWait("f2"); continue }      // the details of a warning
                 // the list is free for some seconds between two questions, too
+                if asked == 1, Words.card.contains(s.title ?? "") {
+                    // after the first question it only prepares; when nothing follows, it has given up without a word
+                    if freeSince == nil { freeSince = hands.now() }
+                    if hands.now() - freeSince! > 90 * hands.pace { throw fail("Diegimas nutrūko.", "The installation stopped.", s) }
+                }
                 if asked > 1, Words.card.contains(s.title ?? "") {
                     if freeSince == nil { freeSince = hands.now() }
                     if hands.now() - freeSince! > 10 * hands.pace { trace("installed after \(asked) questions"); return }
@@ -509,7 +548,10 @@ public final class PhoneSetup {
     func enter(_ numbers: [(value: Int, digits: Int)], _ words: [String]) throws {
         for _ in 0..<3 {
             try check()
-            for n in numbers { for c in String(format: "%0\(n.digits)d", n.value) { hands.press(String(c)) } }
+            for n in numbers {
+                // with Mobile Speak running the phone loses keys that come too soon after each other
+                for c in String(format: "%0\(n.digits)d", n.value) { hands.press(String(c)); hands.pause(0.5 * hands.pace) }
+            }
             if hands.wait(15, for: { self.fields($0, below: words) == numbers.map { $0.value } }) != nil { return }
             trace("typed wrong: \(hands.read().spoken)")
             for _ in 0..<3 { hands.press("left") }
