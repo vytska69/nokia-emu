@@ -115,6 +115,34 @@ static DisplayChangeListener nokia_dcl = { .ops = &nokia_dpy_ops };
 
 /* ---- calls from the app: carried out in the main loop's thread ---- */
 
+/*
+ * QEMU runs the bottom halves that wait at the same time newest first. A key that went down and up while the main loop was busy would
+ * stay down, and the release before a pause would be lost, as a stopped machine takes no keys. So the calls wait in a queue of their own.
+ */
+typedef struct {
+    QEMUBHFunc *run;
+    void *opaque;
+} NokiaCall;
+
+static GAsyncQueue *nokia_calls;
+
+static void nokia_call_bh(void *opaque)
+{
+    g_autofree NokiaCall *call = g_async_queue_try_pop(nokia_calls);
+    if (call) {
+        call->run(call->opaque);
+    }
+}
+
+static void nokia_call(QEMUBHFunc *run, void *opaque)
+{
+    NokiaCall *call = g_new(NokiaCall, 1);
+    call->run = run;
+    call->opaque = opaque;
+    g_async_queue_push(nokia_calls, call);
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), nokia_call_bh, NULL);
+}
+
 typedef struct {
     int code;
     bool down;
@@ -135,7 +163,7 @@ static void nokia_key(const char *name, bool down)
     NokiaKey *key = g_new(NokiaKey, 1);
     key->code = code;
     key->down = down;
-    aio_bh_schedule_oneshot(qemu_get_aio_context(), nokia_key_bh, key);
+    nokia_call(nokia_key_bh, key);
 }
 
 static void nokia_battery_bh(void *opaque)
@@ -147,8 +175,7 @@ static void nokia_battery_bh(void *opaque)
 
 static void nokia_battery(int percent, bool charging)
 {
-    aio_bh_schedule_oneshot(qemu_get_aio_context(), nokia_battery_bh,
-                            (void *)(intptr_t)(MIN(MAX(percent, 0), 100) | charging << 8));
+    nokia_call(nokia_battery_bh, (void *)(intptr_t)(MIN(MAX(percent, 0), 100) | charging << 8));
 }
 
 typedef struct {
@@ -183,7 +210,7 @@ static void nokia_pause(bool paused)
     qemu_sem_init(&p->done, 0);
     p->users = 2;
     p->paused = paused;
-    aio_bh_schedule_oneshot(qemu_get_aio_context(), nokia_pause_bh, p);
+    nokia_call(nokia_pause_bh, p);
     qemu_sem_timedwait(&p->done, 3000);
     nokia_pause_put(p);
 }
@@ -201,6 +228,7 @@ static void nokia_restart(void)
 static void nokia_run(int argc, char **argv, const NokiaEngineHooks *hooks)
 {
     nokia_hooks = *hooks;
+    nokia_calls = g_async_queue_new();
     qemu_init(argc, argv);
     nokia_dcl.con = qemu_console_lookup_by_index(0);
     if (nokia_dcl.con) {

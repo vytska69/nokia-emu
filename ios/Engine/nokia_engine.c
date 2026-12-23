@@ -467,13 +467,18 @@ void nokia_pause(bool paused)
 
 void nokia_quit(void)
 {
-    if (!running()) {
-        return;
-    }
-    api->quit();
     struct timespec limit;
     clock_gettime(CLOCK_REALTIME, &limit);
     limit.tv_sec += 5;
+    pthread_mutex_lock(&lock);
+    while (started && !ready && !ended && !pthread_cond_timedwait(&changed, &lock, &limit)) {      /* it is still being made */
+    }
+    bool now = ready && !ended;
+    pthread_mutex_unlock(&lock);
+    if (!now) {
+        return;
+    }
+    api->quit();
     pthread_mutex_lock(&lock);
     while (!ended && !pthread_cond_timedwait(&changed, &lock, &limit)) {
     }
