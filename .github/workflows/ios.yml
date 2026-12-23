@@ -4,20 +4,20 @@ name: iOS app
 on:
   push:
     branches: [main]
-    paths: ['ios/**', 'qemu/**', '.github/workflows/ios.yml']
+    paths: ['ios/**', 'qemu/**', '!**/test/**', '!**/Tests/**', '!ios/scripts/build-host.sh', '!**.md']
   workflow_dispatch:
 permissions:
   contents: write            # the release
+# one build at a time; of the pushes in the meantime only the newest is built afterwards
+concurrency:
+  group: ios-app
+  cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
 jobs:
-  # The waiting times for the Macs of GitHub differ, up to ten minutes: two kinds at the same time, the first one publishes.
   ipa:
-    strategy:
-      fail-fast: false
-      matrix: { os: [macos-26, macos-15-intel] }
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +44,7 @@ jobs:
       - name: App
         run: ios/build-ipa.sh out/Frameworks out/ipa ${{ github.run_number }}
       - uses: actions/upload-artifact@v4
-        with: { name: "NokiaEmu-${{ matrix.os }}", path: out/ipa/NokiaEmu.ipa, if-no-files-found: error }
+        with: { name: NokiaEmu, path: out/ipa/NokiaEmu.ipa, if-no-files-found: error }
       - name: Release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
@@ -62,7 +62,9 @@ jobs:
           gh release edit ios-latest --notes-file notes.md
 
   # The same app with a stand-in for the emulator, in the simulator: does it start, and what does it look like?
+  # Only when it is asked for: there are few Macs, and the IPA should not wait for one.
   demo:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-26
     timeout-minutes: 45
     steps:
