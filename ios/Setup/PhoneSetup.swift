@@ -624,13 +624,15 @@ public final class PhoneSetup {
                 unmoved = hands.wait(4, for: { digits($0) != before }) == nil ? unmoved + 1 : 0
                 hands.pause(0.3 * hands.pace)
             }
+            var first = true
             for n in numbers {
                 // with Mobile Speak running the phone loses keys that come too soon after each other
                 for c in String(format: "%0\(n.digits)d", n.value) {
                     let before = digits(hands.read())
                     hands.press(String(c))
                     // Each digit changes what is shown. A slow phone has lost the first one after a pause.
-                    if hands.wait(4, for: { digits($0) != before }) == nil { trace("again \(c)"); hands.press(String(c)); _ = hands.wait(4) { digits($0) != before } }
+                    if hands.wait(4, for: { digits($0) != before }) == nil, first { trace("again \(c)"); hands.press(String(c)); _ = hands.wait(4) { digits($0) != before } }
+                    first = false
                     hands.pause(0.15)                              // no longer: the editor closes a half typed number by itself
                 }
             }
